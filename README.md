@@ -200,6 +200,17 @@ to 64 MB/s, a file written, synced and read back matched, and no CRC, timeout
 or I/O errors were logged. Writes (about 9 MB/s) are limited by the flash, not
 the bus. The bus clock doesn't change wear, which depends on what is written.
 
+## Wi-Fi on kernel 6.6
+
+The 6.6 build drives the RTL8821CU on the internal USB hub with rtw88, its
+firmware built in. Both power-saving paths are off, as the adapter doesn't
+always come back from either and the link drops ("No networks found" on the
+touchscreen until a power cycle):
+
+- **In-chip power saving (LPS):** `CFG80211_DEFAULT_PS` is off.
+- **USB autosuspend:** `usbcore.autosuspend=-1` is built into the command line,
+  so no USB device is ever runtime-suspended.
+
 ## License
 
 GPL-2.0, as the Linux kernel ([LICENSE](LICENSE)).
