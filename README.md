@@ -211,6 +211,16 @@ touchscreen until a power cycle):
 - **USB autosuspend:** `usbcore.autosuspend=-1` is built into the command line,
   so no USB device is ever runtime-suspended.
 
+Two rtw88 fixes from later 6.6 stable releases (6.6.23) that the SDK's 6.6.18
+lacks:
+
+- **`patches/0011`** (upstream `41a7acb7`): the RTL8821CU needs an extra
+  register access after each read and write, or the firmware upload fails when
+  the adapter comes back from idle (`failed to download firmware`, `failed to
+  leave ips state`), which dropped the link while roaming between access points.
+- **`patches/0012`** (upstream `e1dfa214`): loads the extra AGC table at the
+  right point of the chip setup, which caused beacon loss and disconnects.
+
 ## License
 
 GPL-2.0, as the Linux kernel ([LICENSE](LICENSE)).
