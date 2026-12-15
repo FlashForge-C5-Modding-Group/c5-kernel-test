@@ -3,6 +3,12 @@
 CONFIG_DT_X2600_MODULE_BASE=y
 CONFIG_DT_X2600_MODULE_BASE_DTS_FILE="creator5.dts"
 CONFIG_HIGHMEM=y
+# Where the xImage decompressor runs; the kernel unpacks from 0x80010000 up to
+# just below it. Ingenic's 0x80F00000 leaves 15 MB, which tracing and cgroups
+# (config/observe.fragment) outgrow. 19 MB: 2.3 MB of room above the current
+# kernel, and the image plus the decompressor's 4 MB heap still end under the
+# 32 MB that c5_kexec keeps free (kexec/c5_kexec_main.c, SAFE_PHYS).
+CONFIG_XIMAGE_LDADDR=0x81300000
 # Root file system: squashfs (zstd on 2.0.7+, lzo on older releases)
 CONFIG_SQUASHFS=y
 CONFIG_SQUASHFS_ZSTD=y

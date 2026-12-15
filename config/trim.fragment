@@ -1,0 +1,23 @@
+# Built-in code the printer can't use, out of the kernel image (it sits in RAM
+# for good; this is ~1.5 MB on a 256 MB printer).
+# Raw flash: the printer boots from eMMC, it has no NAND or NOR
+# CONFIG_MTD is not set
+# CONFIG_JFFS2_FS is not set
+# CONFIG_UBIFS_FS is not set
+# No sound card: the buzzer is a PWM pin (/dev/jz_pwm), not ALSA. Ingenic's
+# ASoC driver selects SOUND, so it goes first.
+# CONFIG_SND_ASOC_INGENIC is not set
+# CONFIG_SOUND is not set
+# Media: USB (UVC) cameras and Ingenic's JPEG/video codecs only, no TV tuners,
+# radio, SDR or test drivers (without the filter they all default on)
+CONFIG_MEDIA_SUPPORT_FILTER=y
+CONFIG_MEDIA_CAMERA_SUPPORT=y
+CONFIG_MEDIA_USB_SUPPORT=y
+CONFIG_MEDIA_PLATFORM_SUPPORT=y
+# CONFIG_MEDIA_ANALOG_TV_SUPPORT is not set
+# CONFIG_MEDIA_DIGITAL_TV_SUPPORT is not set
+# CONFIG_MEDIA_RADIO_SUPPORT is not set
+# CONFIG_MEDIA_SDR_SUPPORT is not set
+# CONFIG_MEDIA_TEST_SUPPORT is not set
+# One network interface, nothing to bridge
+# CONFIG_BRIDGE is not set

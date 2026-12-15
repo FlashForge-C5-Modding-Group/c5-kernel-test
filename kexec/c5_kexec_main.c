@@ -47,8 +47,9 @@
 
 /*
  * Everything below this physical address may be overwritten while the new kernel
- * starts: the uImage at its load address (16-21 MB for these images) and the
- * kernel it unpacks to 0x80010000. Staged pages, the trampoline and argv stay above.
+ * starts: the uImage at its load address (16-21 MB for FlashForge's images, 19-27 MB
+ * for c5-kernel's) and the kernel it unpacks to 0x80010000. Staged pages, the
+ * trampoline and argv stay above.
  */
 #define SAFE_PHYS	(32UL << 20)
 #define MAX_IMAGE	(8UL << 20)	/* 2048 pages: what the page list holds */

@@ -75,6 +75,16 @@ done
 
 make -C "$KSRC" O="$OUT" -j"${JOBS:-$(nproc)}" "${@:-vmlinux}"
 
+# The xImage decompressor runs at CONFIG_XIMAGE_LDADDR and unpacks the kernel
+# from 0x80010000 up: a kernel reaching past it overwrites the decompressor
+# and never boots
+ldaddr=$(sed -n 's/^CONFIG_XIMAGE_LDADDR=//p' "$OUT/.config")
+kend=$(awk '$3 == "_end" { print $1 }' "$OUT/System.map")
+if [ -n "$ldaddr" ] && [ -n "$kend" ] &&
+   [ $(( 0x${kend: -8} )) -ge $(( ldaddr & 0xffffffff )) ]; then
+    die "kernel ends at 0x${kend: -8}, past the xImage load address $ldaddr"
+fi
+
 # c5_kexec.ko for this kernel (a module only loads into the kernel it was built
 # for): $OUT/c5-kexec/c5_kexec.ko, installed as c5_kexec-<uname -r>.ko next to
 # kexec/c5-kexec.sh

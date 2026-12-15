@@ -1,0 +1,10 @@
+# Multi-Gen LRU: the current page reclamation. On a 0.5 GB RAM printer running
+# Klipper, Moonraker and the screen under memory pressure, MGLRU's better
+# eviction choices mean fewer stalls and fewer wrong-page evictions than the
+# classic active/inactive LRU. 6.6 has it in-tree; this only turns it on, by
+# default, with the runtime toggle left available:
+#   /sys/kernel/mm/lru_gen/enabled  (write 0 there to fall back at run time)
+CONFIG_LRU_GEN=y
+CONFIG_LRU_GEN_ENABLED=y
+# Debug-only per-node/per-memcg stats: off (memory overhead for nothing here)
+# CONFIG_LRU_GEN_STATS is not set

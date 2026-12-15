@@ -45,7 +45,20 @@ echo "c5-kexec: running $(uname -r) $(uname -v)"
 grep -q '|' /proc/cmdline && die "/proc/cmdline contains |"
 # What an earlier c5-kexec boot (or a 6.6 kernel's built-in command line) added
 # comes off, so it doesn't pile up
-CMDLINE=$(sed -e 's/ console=tty0//g; s/ fbcon=[^ ]*//g; s/ ieee754=relaxed//g; s/ clk_ignore_unused//g; s/ usbcore.autosuspend=-1//g; s/ panic=[0-9]*//g' /proc/cmdline)
+CMDLINE=$(sed -e 's/ console=tty0//g; s/ fbcon=[^ ]*//g; s/ ieee754=relaxed//g; s/ clk_ignore_unused//g; s/ usbcore.autosuspend=-1//g; s/ panic=[0-9]*//g; s/ c5_kexec_boot=1//g' /proc/cmdline)
+# Linux 6.x images get FlashForge's rmem back (16 MB right after the first
+# mem= bank, kept for their rmem_manager module, which 6.x doesn't load). The
+# RISC-V core's rtos_size region after it stays reserved.
+case "$(dd if="$IMAGE" bs=1 skip=32 count=32 2>/dev/null | tr -d '\000')" in
+    Linux-6.*)
+        low=$(echo "$CMDLINE " | sed -n 's/.* mem=\([0-9]*\)M@0x0 rmem=\([0-9]*\)M@0x\([0-9a-fA-F]*\) .*/\1 \2 \3/p')
+        if [ -n "$low" ]; then
+            set -- $low
+            # Only when rmem starts right where the first bank ends
+            [ $(( 0x$3 )) -eq $(( $1 << 20 )) ] &&
+                CMDLINE=$(echo "$CMDLINE " | sed "s/ mem=$1M@0x0 rmem=$2M@0x$3 / mem=$(( $1 + $2 ))M@0x0 /; s/ *\$//")
+        fi ;;
+esac
 if [ -n "$CONSOLE" ]; then
     # Boot messages on the touchscreen (the new kernel's framebuffer console), turned
     # like GrumpyScreen's display_rotate, which counts the other way round from
