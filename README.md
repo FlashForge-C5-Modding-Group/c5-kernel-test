@@ -161,7 +161,9 @@ make -C /path/to/kernel-5.10 O=/path/to/stock-config-tree M=$PWD/kexec \
 
 Ingenic's 6.6 SDK is Linux 6.6.18 with the real-time patches, which this board
 doesn't use. This branch puts Ingenic's own changes on Linux 6.6.166 instead,
-without the real-time patches. **It hasn't run on a printer yet.**
+without the real-time patches. It has been started on one Creator 5 Pro through
+kexec: Klipper with all four boards, the touchscreen, camera and Wi-Fi came up.
+**Nothing has been printed on it yet.**
 
 ```sh
 ./prepare.sh /path/to/ingenic-linux-kernel6.6-x2600-v1.0-20250221/kernel/kernel-6.6 ~/linux-c5
@@ -187,6 +189,29 @@ Beyond the patches the 6.6 kernel already had:
   data written at the wrong moment waits until something else is written.
 - **`patches/0019`**: `ntfs3` also mounts as `ntfs`, read-only unless it is
   remounted. Linux 6.6.166 no longer has the old NTFS driver.
+- **`patches/0020`** and **`0021`**: a program that should go first interrupts
+  the running one at once (`RUN_TO_PARITY` off), and a slice ends on time with a
+  timer (`HRTICK`) instead of at the next 10 ms tick. `HRTICK` counted from the
+  last switch, so a program that was picked again got no timer: it now goes by
+  the EEVDF deadline.
+- **`patches/0022`**: a CPU group's share was worked out in 32 bits. With
+  `cpu.weight` 1000 and three busy threads at nice -20, as Klipper has, that
+  overflowed and the group got the smallest share there is.
+
+How late a program wakes up from a 1 ms sleep with both cores busy, 8,000 times:
+
+| | Over 1 ms late | Worst |
+| --- | --- | --- |
+| FlashForge's kernel, nice -20 | 39 | 10.5 ms |
+| This one, nice -20 | 30 | 1.9 ms |
+| FlashForge's kernel, nice 0 | 54 | 8.2 ms |
+| This one, nice 0 | 1,022 | 8.6 ms |
+| In a CPU group with Klipper, without `0022` | 464 to 653 | 455 to 842 ms |
+| The same with `0022` | 134 to 171 | 2.4 to 2.8 ms |
+
+Still slower than FlashForge's kernel: switching to another thread and back (43
+instead of 24 us) and a new page of memory (5.6 instead of 3.9 us). Reading the
+clock is faster (170 instead of 675 ns).
 
 Not taken from the 5.10 SDK: DMA for the serial ports and the display's layer
 composer (the Creator 5 uses neither), SD card slots, and locking for the JPEG
@@ -252,7 +277,7 @@ Not run on a printer yet.
 
 ## CPU fixes on kernel 6.6
 
-Not run on a printer yet either:
+Both were in the kernel that ran on a printer, see above:
 
 - **`patches/0013`**: Ingenic's 5.10 SDK checks whether a TLB entry is gone
   before it updates it, the 6.6 SDK doesn't and could write to the wrong entry.

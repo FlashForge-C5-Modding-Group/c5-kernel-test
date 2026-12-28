@@ -1,0 +1,58 @@
+sched: end a slice on time with a timer, not at the next 10 ms tick. HRTICK
+counted the slice from when the task was last switched to, so one that was
+picked again got no timer. Time it to the EEVDF deadline instead.
+
+diff -ru a/kernel/sched/fair.c b/kernel/sched/fair.c
+--- a/kernel/sched/fair.c	2026-12-28 17:24:53.916865820 -0500
++++ b/kernel/sched/fair.c	2026-12-28 17:24:53.922927545 -0500
+@@ -6647,21 +6647,28 @@
+ static void hrtick_start_fair(struct rq *rq, struct task_struct *p)
+ {
+ 	struct sched_entity *se = &p->se;
++	u64 delta = U64_MAX;
+ 
+ 	SCHED_WARN_ON(task_rq(p) != rq);
+ 
+-	if (rq->cfs.h_nr_running > 1) {
+-		u64 ran = se->sum_exec_runtime - se->prev_sum_exec_runtime;
+-		u64 slice = se->slice;
+-		s64 delta = slice - ran;
++	/*
++	 * An entity runs until its virtual deadline: update_deadline() then moves
++	 * that ahead and reschedules. The first one of the task and its groups
++	 * that has others to make way for.
++	 */
++	for_each_sched_entity(se) {
++		s64 vdelta = se->deadline - se->vruntime;
+ 
+-		if (delta < 0) {
+-			if (task_current(rq, p))
+-				resched_curr(rq);
+-			return;
+-		}
+-		hrtick_start(rq, delta);
++		if (cfs_rq_of(se)->nr_running <= 1)
++			continue;
++		if (vdelta <= 0)
++			delta = 0;
++		else
++			delta = min_t(u64, delta, div_u64((u64)vdelta *
++				scale_load_down(se->load.weight), 1024) + 1);
+ 	}
++	if (delta != U64_MAX)
++		hrtick_start(rq, delta);
+ }
+ 
+ /*
+diff -ru a/kernel/sched/features.h b/kernel/sched/features.h
+--- a/kernel/sched/features.h	2026-12-28 17:24:53.919571856 -0500
++++ b/kernel/sched/features.h	2026-12-28 17:24:53.920396004 -0500
+@@ -26,7 +26,7 @@
+  */
+ SCHED_FEAT(WAKEUP_PREEMPTION, true)
+ 
+-SCHED_FEAT(HRTICK, false)
++SCHED_FEAT(HRTICK, true)
+ SCHED_FEAT(HRTICK_DL, false)
+ SCHED_FEAT(DOUBLE_TICK, false)
+ 

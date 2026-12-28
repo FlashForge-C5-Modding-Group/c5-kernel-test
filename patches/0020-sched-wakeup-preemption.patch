@@ -1,0 +1,15 @@
+sched: RUN_TO_PARITY lets a running task finish its slice before one that woke
+up and should go first. The slice is only looked at on the tick, 10 ms at 100 Hz.
+Off: Klipper preempts at once, as with 5.10.
+
+--- a/kernel/sched/features.h
++++ b/kernel/sched/features.h
+@@ -6,7 +6,7 @@
+  */
+ SCHED_FEAT(PLACE_LAG, true)
+ SCHED_FEAT(PLACE_DEADLINE_INITIAL, true)
+-SCHED_FEAT(RUN_TO_PARITY, true)
++SCHED_FEAT(RUN_TO_PARITY, false)
+ 
+ /*
+  * Prefer to schedule the task we woke last (assuming it failed

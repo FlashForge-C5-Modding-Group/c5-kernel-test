@@ -1,0 +1,19 @@
+sched: calc_group_shares() multiplied in 32 bits. With cpu.weight 1000 and
+three runnable nice -20 threads, which is Klipper, that went negative and the
+group got MIN_SHARES: waits of up to a second behind any other program.
+
+diff -ru a/kernel/sched/fair.c b/kernel/sched/fair.c
+--- a/kernel/sched/fair.c	2026-12-28 17:38:52.014517913 -0500
++++ b/kernel/sched/fair.c	2026-12-28 17:38:52.016499586 -0500
+@@ -4006,9 +4006,8 @@
+ 	tg_weight -= cfs_rq->tg_load_avg_contrib;
+ 	tg_weight += load;
+ 
+-	shares = (tg_shares * load);
+-	if (tg_weight)
+-		shares /= tg_weight;
++	/* 64 bits: three nice -20 tasks and cpu.weight 1000 are past 2^31 */
++	shares = tg_weight ? div_s64((s64)tg_shares * load, tg_weight) : tg_shares;
+ 
+ 	/*
+ 	 * MIN_SHARES has to be unscaled here to support per-CPU partitioning
