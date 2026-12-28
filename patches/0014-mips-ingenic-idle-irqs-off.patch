@@ -1,0 +1,14 @@
+MIPS: idle: since 6.3 an idle routine has to return with interrupts still off,
+which the idle loop turns on itself once RCU is watching again. Ingenic's own
+routine still turned them on.
+
+--- a/arch/mips/kernel/idle.c
++++ b/arch/mips/kernel/idle.c
+@@ -69,7 +69,6 @@
+ 		"       sync                    \n"
+ 		"       wait                    \n"
+ 		"       .set    pop             \n");
+-	raw_local_irq_enable();
+ }
+ 
+ /*

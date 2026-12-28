@@ -1,0 +1,38 @@
+MIPS: tlbex: on the XBurst2 the entry a fault is about can be gone from the TLB
+before the handler looks for it. Ingenic's 5.10 SDK checks for that. Its 6.6 SDK
+lacks the check, and then writes the entry to whatever place the failed search
+left behind. The warning is about CPUs without
+their own read/execute-inhibit handlers: left out for this one, as in 5.10.
+
+--- a/arch/mips/mm/tlbex.c
++++ b/arch/mips/mm/tlbex.c
+@@ -1987,6 +1987,9 @@
+ 
+ static bool cpu_has_tlbex_tlbp_race(void)
+ {
++	if (IS_ENABLED(CONFIG_MACH_XBURST2))
++		return true;
++
+ 	/*
+ 	 * When a Hardware Table Walker is running it can replace TLB entries
+ 	 * at any time, leading to a race between it & the CPU.
+@@ -2120,7 +2123,8 @@
+ 		 * also have dedicated RiXi exception handlers, so this
+ 		 * shouldn't be hit.
+ 		 */
+-		WARN(cpu_has_tlbex_tlbp_race(), "Unhandled race in RiXi path");
++		WARN(!IS_ENABLED(CONFIG_MACH_XBURST2) && cpu_has_tlbex_tlbp_race(),
++		     "Unhandled race in RiXi path");
+ 
+ 		uasm_i_tlbr(&p);
+ 
+@@ -2186,7 +2190,8 @@
+ 		 * also have dedicated RiXi exception handlers, so this
+ 		 * shouldn't be hit.
+ 		 */
+-		WARN(cpu_has_tlbex_tlbp_race(), "Unhandled race in RiXi path");
++		WARN(!IS_ENABLED(CONFIG_MACH_XBURST2) && cpu_has_tlbex_tlbp_race(),
++		     "Unhandled race in RiXi path");
+ 
+ 		uasm_i_tlbr(&p);
+ 
