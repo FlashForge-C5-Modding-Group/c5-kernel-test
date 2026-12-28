@@ -200,6 +200,30 @@ to 64 MB/s, a file written, synced and read back matched, and no CRC, timeout
 or I/O errors were logged. Writes (about 9 MB/s) are limited by the flash, not
 the bus. The bus clock doesn't change wear, which depends on what is written.
 
+## 2D engine on kernel 6.6
+
+`drivers/c5_2d.c` is the driver from
+[c5-2d-module](https://github.com/FlashForge-C5-Modding-Group/c5-2d-module)
+ported to 6.6, for `/dev/c5_2d`, which HappyScreen draws with. `patches/0015`
+builds it as a module and exports what it needs. `build.sh` puts it in
+`$OUT/c5-kexec/c5_2d.ko`. OpenCreator's `35-2d-engine.sh` loads it from
+`/usr/data/opencreator/startup/2d-engine/c5_2d-$(uname -r).ko`.
+
+The engine never stops reading its driver's memory, so the driver must not be
+loaded when another kernel is started: `c5-kexec.sh --go` refuses then. Switch
+it off first with `echo off > /usr/data/opencreator/2d-engine.state` and a reboot.
+
+Not run on a printer yet.
+
+## CPU fixes on kernel 6.6
+
+Not run on a printer yet either:
+
+- **`patches/0013`**: Ingenic's 5.10 SDK checks whether a TLB entry is gone
+  before it updates it, the 6.6 SDK doesn't and could write to the wrong entry.
+- **`patches/0014`**: Ingenic's idle routine turned interrupts back on, which
+  the kernel does itself since 6.3.
+
 ## Wi-Fi on kernel 6.6
 
 The 6.6 build drives the RTL8821CU on the internal USB hub with rtw88, its

@@ -1,0 +1,87 @@
+/* SPDX-License-Identifier: MIT */
+/* The registers and commands of Vivante's GC200 used here. Names and values are from
+ * the etnaviv project (state.xml.h, state_2d.xml.h, cmdstream.xml.h, state_hi.xml.h). */
+#ifndef GC200_H
+#define GC200_H
+
+#define HI_CLOCK_CONTROL 0x000
+#define HI_IDLE_STATE 0x004
+#define HI_AXI_STATUS 0x00c
+#define HI_INTR_ACKNOWLEDGE 0x010
+#define HI_INTR_ENBL 0x014
+#define HI_CHIP_MODEL 0x020
+#define HI_CHIP_REV 0x024
+#define MC_MEMORY_BASE_ADDR_FIRST 0x418 /* for each of five readers */
+#define MC_MEMORY_BASE_ADDR_LAST 0x428
+#define FE_COMMAND_ADDRESS 0x654
+#define FE_COMMAND_CONTROL 0x658
+#define FE_COMMAND_CONTROL_ENABLE 0x10000
+
+#define FSCALE_FULL (0x40 << 2)
+#define FSCALE_CMD_LOAD 0x200
+#define INTR_AXI_BUS_ERROR 0x80000000u
+
+#define CMD_LOAD_STATE 0x08000000 /* | count << 16 | register >> 2 */
+#define CMD_NOP 0x18000000
+#define CMD_DRAW_2D 0x20000000 /* | rectangles << 8 */
+#define CMD_WAIT 0x38000000    /* | cycles */
+#define CMD_LINK 0x40000000    /* | 64 bit words to read */
+#define CMD_STALL 0x48000000
+#define FE_TO_PE 0x701
+
+#define GL_PIPE_SELECT 0x3800
+#define GL_EVENT 0x3804
+#define GL_EVENT_FROM_PE 0x40
+#define GL_SEMAPHORE_TOKEN 0x3808
+#define GL_FLUSH_CACHE 0x380c
+#define GL_FLUSH_CACHE_PE2D 0x8
+
+#define DE_SRC_ADDRESS 0x1200
+#define DE_SRC_STRIDE 0x1204
+#define DE_SRC_ROTATION_CONFIG 0x1208
+#define DE_SRC_CONFIG 0x120c
+#define DE_SRC_ORIGIN 0x1210
+#define DE_SRC_SIZE 0x1214
+#define DE_SRC_COLOR_BG 0x1218
+#define DE_SRC_COLOR_FG 0x121c
+#define DE_STRETCH_FACTOR_LOW 0x1220
+#define DE_STRETCH_FACTOR_HIGH 0x1224
+#define DE_DEST_ADDRESS 0x1228
+#define DE_DEST_STRIDE 0x122c
+#define DE_DEST_ROTATION_CONFIG 0x1230
+#define DE_DEST_CONFIG 0x1234
+#define DE_DEST_CONFIG_BIT_BLT 0x2000
+#define DE_ROP 0x125c
+#define DE_ROP_SOURCE 0x30cccc
+#define DE_CLIP_TOP_LEFT 0x1260
+#define DE_CLIP_BOTTOM_RIGHT 0x1264
+#define DE_CLEAR_BYTE_MASK 0x1268
+#define DE_CONFIG 0x126c
+#define DE_CLEAR_PIXEL_VALUE_LOW 0x1270
+#define DE_CLEAR_PIXEL_VALUE_HIGH 0x1274
+#define DE_SRC_ORIGIN_FRACTION 0x1278
+#define DE_ALPHA_CONTROL 0x127c
+#define DE_ALPHA_MODES 0x1280
+#define DE_ALPHA_MODES_OVER 0x31000000 /* src * 1 + dst * (1 - src's alpha) */
+#define DE_ALPHA_MODES_SRC_SCALED 0x200
+#define DE_DEST_ROTATION_HEIGHT 0x12b4
+#define DE_SRC_ROTATION_HEIGHT 0x12b8
+#define DE_ROT_ANGLE 0x12bc
+#define DE_CLEAR_PIXEL_VALUE32 0x12c0
+#define DE_DEST_COLOR_KEY 0x12c4
+#define DE_GLOBAL_SRC_COLOR 0x12c8
+#define DE_GLOBAL_DEST_COLOR 0x12cc
+#define DE_COLOR_MULTIPLY_MODES 0x12d0
+#define DE_COLOR_MULTIPLY_SRC 0x1
+#define DE_COLOR_MULTIPLY_SRC_GLOBAL_ALPHA 0x100
+#define DE_PE_TRANSPARENCY 0x12d4
+#define DE_PE_CONTROL 0x12d8
+#define DE_PE_DITHER_LOW 0x12e8
+#define DE_PE_DITHER_HIGH 0x12ec
+
+#define DE_FORMAT_R5G6B5 0x4
+#define DE_FORMAT_X8R8G8B8 0x5
+#define DE_FORMAT_A8R8G8B8 0x6
+#define DE_FORMAT_A8 0x10
+
+#endif

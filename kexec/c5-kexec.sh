@@ -78,6 +78,12 @@ if [ -z "$GO" ]; then
     exit 0
 fi
 
+# The 2D engine never stops reading the driver's memory, which the new kernel
+# would use for something else
+grep -q '^c5_2d ' /proc/modules &&
+    die "the 2D engine's driver is loaded. Restart without it first:
+  echo off > /usr/data/opencreator/2d-engine.state; reboot"
+
 # Not during a print: the MCUs would lose Klipper mid-move
 state=$(wget -q -O - "http://127.0.0.1:7125/printer/objects/query?print_stats=state" 2>/dev/null |
     sed -n 's/.*"state": *"\([a-z]*\)".*/\1/p')

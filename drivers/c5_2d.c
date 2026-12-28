@@ -1,0 +1,785 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * The 2D engine of Ingenic's X2600 (Vivante GC200, revision 0x4510) in the FlashForge
+ * Creator 5, for kernel 6.6. From c5-2d-module, which has the one for the stock kernel
+ * and describes the engine. See c5_2d.h for programs.
+ *
+ * The engine reads one endless list of commands. After an END it only ever repeats
+ * what it has read, until the printer restarts, and its soft reset does not help on
+ * this revision. So the list is started once and ends in a WAIT and a LINK back to
+ * that WAIT. New jobs are hooked on by turning the WAIT into a LINK to them. This is
+ * also why the module can't be unloaded: the engine never stops reading its memory.
+ */
+#include <linux/clk.h>
+#include <linux/delay.h>
+#include <linux/dma-mapping.h>
+#include <linux/fb.h>
+#include <linux/fs.h>
+#include <linux/interrupt.h>
+#include <linux/io.h>
+#include <linux/miscdevice.h>
+#include <linux/mm.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/platform_device.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
+#include <linux/wait.h>
+
+#include "c5_2d.h"
+#include "gc200.h"
+
+#define ENGINE_BASE 0x13100000
+#define ENGINE_IRQ (8 + 28) /* the interrupt controller's inputs start at 8 */
+#define ENGINE_HZ 600000000 /* as Ingenic's own driver */
+#define CPM_CLKGR1 0x10000028
+#define CLKGR1_G2D BIT(15)
+
+#define SLOT_SIZE 512 /* bytes of commands for a job */
+#define SLOTS 128
+#define MAX_JOBS 32
+#define MAX_PENDING 28 /* submissions, each has one of the engine's 29 free events */
+#define MAX_BUFFERS 64
+#define MAX_BUFFER_SIZE (4 << 20)
+#define WAIT_CYCLES 1000
+
+struct buffer {
+	void *cpu;
+	dma_addr_t dma;
+	u32 size; /* 0: there is none */
+	bool pages; /* of its own, not of the screen's second picture */
+	unsigned int mappings;
+	u32 fence; /* of the last jobs with it */
+	struct client *client;
+};
+
+struct client {
+	struct buffer buffers[MAX_BUFFERS]; /* number 1 is the first */
+	struct mutex lock;
+};
+
+/* drivers/video/fbdev/core/fbmem.c */
+extern struct fb_info *registered_fb[FB_MAX];
+
+static struct engine {
+	struct device *dev;
+	void __iomem *regs;
+	u32 *ring;
+	dma_addr_t ring_dma;
+	u32 *wait; /* the WAIT it goes round in */
+	unsigned int slot; /* the next free one */
+	unsigned int slots_used;
+	struct mutex submit_lock;
+
+	spinlock_t lock; /* the rest */
+	u32 submitted, done; /* fences */
+	unsigned int slots_of[MAX_PENDING];
+	bool broken;
+	wait_queue_head_t progress;
+
+	struct buffer *spare; /* who has the screen's second picture, under submit_lock */
+} engine;
+
+static bool fence_done(u32 fence)
+{
+	return (s32)(READ_ONCE(engine.done) - fence) >= 0;
+}
+
+static irqreturn_t engine_irq(int irq, void *data)
+{
+	u32 events = readl(engine.regs + HI_INTR_ACKNOWLEDGE);
+	u32 fence;
+
+	if (!events)
+		return IRQ_NONE;
+	spin_lock(&engine.lock);
+	if (events & INTR_AXI_BUS_ERROR) {
+		dev_err_ratelimited(engine.dev, "bus error, status %08x\n", readl(engine.regs + HI_AXI_STATUS));
+		engine.broken = true;
+	}
+	/* they finish in order: a later one's event means the earlier ones are done */
+	for (fence = engine.submitted; fence != engine.done; fence--) {
+		if (events & BIT(fence % MAX_PENDING + 1)) {
+			while (engine.done != fence) {
+				engine.done++;
+				engine.slots_used -= engine.slots_of[engine.done % MAX_PENDING];
+			}
+			break;
+		}
+	}
+	spin_unlock(&engine.lock);
+	wake_up_all(&engine.progress);
+	return IRQ_HANDLED;
+}
+
+static int engine_wait(u32 fence)
+{
+	/* 32 jobs of a whole screen take 0.1 s */
+	if (!wait_event_timeout(engine.progress, fence_done(fence) || engine.broken, 2 * HZ) && !fence_done(fence)) {
+		dev_err(engine.dev, "no answer: idle %08x status %08x. It works again after a restart.\n",
+			readl(engine.regs + HI_IDLE_STATE), readl(engine.regs + HI_AXI_STATUS));
+		engine.broken = true;
+		wake_up_all(&engine.progress);
+	}
+	return engine.broken ? -EIO : 0;
+}
+
+static u32 *put(u32 *at, u32 reg, u32 value)
+{
+	*at++ = CMD_LOAD_STATE | 1 << 16 | reg >> 2;
+	*at++ = value;
+	return at;
+}
+
+static u32 engine_format(u32 format)
+{
+	switch (format) {
+	case C5_2D_XRGB8888:
+		return DE_FORMAT_X8R8G8B8;
+	case C5_2D_ARGB8888:
+		return DE_FORMAT_A8R8G8B8;
+	case C5_2D_RGB565:
+		return DE_FORMAT_R5G6B5;
+	default:
+		return DE_FORMAT_A8;
+	}
+}
+
+static u32 pixel_size(u32 format)
+{
+	return format == C5_2D_A8 ? 1 : format == C5_2D_RGB565 ? 2 : 4;
+}
+
+static u32 *put_job(u32 *at, const struct c5_2d_job *job, u32 dst, u32 src)
+{
+	static const u32 angles[] = {0, 6, 5, 4};
+	const bool over = job->op == C5_2D_BLEND || job->op == C5_2D_MASK;
+	const bool mask = job->op == C5_2D_MASK;
+	const u32 format = engine_format(job->src.format);
+	const u32 colour = 0xff000000 | job->colour;
+	/* the clear value is in the target's own format, twice */
+	const u32 r = job->colour >> 16 & 255, g = job->colour >> 8 & 255, b = job->colour & 255;
+	const u32 fill = job->dst.format == C5_2D_RGB565 ? ((r >> 3) << 11 | (g >> 2) << 5 | b >> 3) * 0x10001 : colour;
+	u32 modes = 0, multiply = 0, x, y;
+
+	/* where the part to read starts in the source once that is turned */
+	switch (job->turn) {
+	case C5_2D_TURN_90:
+		x = job->src.height - job->src_y - job->w;
+		y = job->src_x;
+		break;
+	case C5_2D_TURN_180:
+		x = job->src.width - job->src_x - job->w;
+		y = job->src.height - job->src_y - job->h;
+		break;
+	case C5_2D_TURN_270:
+		x = job->src_y;
+		y = job->src.width - job->src_x - job->h;
+		break;
+	default:
+		x = job->src_x;
+		y = job->src_y;
+	}
+	if (over) {
+		modes = DE_ALPHA_MODES_OVER;
+		multiply = DE_COLOR_MULTIPLY_SRC;
+		if (job->alpha < 255) {
+			modes |= DE_ALPHA_MODES_SRC_SCALED;
+			multiply |= DE_COLOR_MULTIPLY_SRC_GLOBAL_ALPHA;
+		}
+	}
+
+	at = put(at, GL_PIPE_SELECT, 1);
+	at = put(at, DE_SRC_ADDRESS, src);
+	at = put(at, DE_SRC_STRIDE, job->src.stride);
+	at = put(at, DE_SRC_ROTATION_CONFIG, job->src.width);
+	at = put(at, DE_SRC_CONFIG, format << 24 | (format & 15));
+	at = put(at, DE_SRC_ORIGIN, x | y << 16);
+	at = put(at, DE_SRC_SIZE, job->src.width | job->src.height << 16);
+	at = put(at, DE_SRC_COLOR_BG, 0);
+	at = put(at, DE_SRC_COLOR_FG, 0);
+	at = put(at, DE_STRETCH_FACTOR_LOW, 0);
+	at = put(at, DE_STRETCH_FACTOR_HIGH, 0);
+	at = put(at, DE_DEST_ADDRESS, dst);
+	at = put(at, DE_DEST_STRIDE, job->dst.stride);
+	at = put(at, DE_DEST_ROTATION_CONFIG, job->dst.width);
+	at = put(at, DE_DEST_CONFIG, engine_format(job->dst.format) | (job->op == C5_2D_FILL ? 0 : DE_DEST_CONFIG_BIT_BLT));
+	at = put(at, DE_ROP, DE_ROP_SOURCE);
+	at = put(at, DE_CLIP_TOP_LEFT, job->x | job->y << 16);
+	at = put(at, DE_CLIP_BOTTOM_RIGHT, (job->x + job->w) | (job->y + job->h) << 16);
+	at = put(at, DE_CONFIG, 0);
+	at = put(at, DE_SRC_ORIGIN_FRACTION, 0);
+	at = put(at, DE_ALPHA_CONTROL, over);
+	at = put(at, DE_ALPHA_MODES, modes);
+	at = put(at, DE_DEST_ROTATION_HEIGHT, job->dst.height);
+	at = put(at, DE_SRC_ROTATION_HEIGHT, job->src.height);
+	at = put(at, DE_ROT_ANGLE, angles[job->turn]);
+	at = put(at, DE_CLEAR_PIXEL_VALUE32, colour);
+	at = put(at, DE_CLEAR_BYTE_MASK, 0xff);
+	at = put(at, DE_CLEAR_PIXEL_VALUE_LOW, fill);
+	at = put(at, DE_CLEAR_PIXEL_VALUE_HIGH, fill);
+	at = put(at, DE_DEST_COLOR_KEY, 0);
+	at = put(at, DE_GLOBAL_SRC_COLOR, job->alpha << 24 | (mask ? job->colour : 0));
+	at = put(at, DE_GLOBAL_DEST_COLOR, 0xffffffff);
+	at = put(at, DE_COLOR_MULTIPLY_MODES, multiply);
+	at = put(at, DE_PE_TRANSPARENCY, 0);
+	at = put(at, DE_PE_CONTROL, 0);
+	at = put(at, DE_PE_DITHER_LOW, 0xffffffff);
+	at = put(at, DE_PE_DITHER_HIGH, 0xffffffff);
+	*at++ = CMD_DRAW_2D | 1 << 8;
+	*at++ = 0;
+	*at++ = job->x | job->y << 16;
+	*at++ = (job->x + job->w) | (job->y + job->h) << 16;
+	/* as libdrm's etnaviv test: a rectangle is only sure to be drawn with these after it */
+	at = put(at, 4, 0);
+	at = put(at, 4, 0);
+	return put(at, 4, 0);
+}
+
+static u32 *put_wait(u32 *at)
+{
+	const u32 here = engine.ring_dma + (at - engine.ring) * 4;
+
+	*at++ = CMD_WAIT | WAIT_CYCLES;
+	*at++ = 0;
+	*at++ = CMD_LINK | 2;
+	*at++ = here;
+	return at;
+}
+
+struct target {
+	u32 dst, src;
+};
+
+/* Jobs that are checked, and that there is room for. Under submit_lock. */
+static u32 engine_submit(const struct c5_2d_job *jobs, const struct target *targets, unsigned int count)
+{
+	const unsigned int slots = max(count, 1u);
+	u32 *first = engine.ring + engine.slot * (SLOT_SIZE / 4), *old = engine.wait;
+	const u32 fence = engine.submitted + 1;
+	unsigned long flags;
+	unsigned int i;
+	u32 length = 0;
+
+	/* last to first: a job's LINK has to say how long the next one is */
+	for (i = slots; i-- > 0;) {
+		const unsigned int slot = (engine.slot + i) % SLOTS;
+		u32 *start = engine.ring + slot * (SLOT_SIZE / 4), *at = start;
+
+		at = count ? put_job(at, &jobs[i], targets[i].dst, targets[i].src) : put(at, GL_PIPE_SELECT, 1);
+		at = put(at, GL_FLUSH_CACHE, GL_FLUSH_CACHE_PE2D);
+		at = put(at, GL_SEMAPHORE_TOKEN, FE_TO_PE);
+		*at++ = CMD_STALL;
+		*at++ = FE_TO_PE;
+		if (i == slots - 1) {
+			at = put(at, GL_EVENT, (fence % MAX_PENDING + 1) | GL_EVENT_FROM_PE);
+			engine.wait = at;
+			at = put_wait(at);
+		} else {
+			*at++ = CMD_LINK | length;
+			*at++ = engine.ring_dma + (slot + 1) % SLOTS * SLOT_SIZE;
+		}
+		length = (at - start) / 2;
+	}
+
+	spin_lock_irqsave(&engine.lock, flags);
+	engine.slots_of[fence % MAX_PENDING] = slots;
+	engine.slots_used += slots;
+	engine.submitted = fence;
+	spin_unlock_irqrestore(&engine.lock, flags);
+	engine.slot = (engine.slot + slots) % SLOTS;
+
+	/* the engine may be reading these two words: the address goes first */
+	old[1] = engine.ring_dma + (first - engine.ring) * 4;
+	wmb();
+	WRITE_ONCE(old[0], CMD_LINK | length);
+	wmb();
+	(void)READ_ONCE(old[0]); /* and out of the write buffer */
+	return fence;
+}
+
+static struct buffer *find_buffer(struct client *client, u32 number, struct buffer *screen)
+{
+	struct buffer *buffer;
+
+	if (number == C5_2D_SCREEN)
+		return screen->size ? screen : NULL;
+	if (number > MAX_BUFFERS)
+		return NULL;
+	buffer = &client->buffers[number - 1];
+	return buffer->size ? buffer : NULL;
+}
+
+/* 0 when all of it lies in its buffer */
+static int check_surface(const struct c5_2d_surface *s, const struct buffer *buffer)
+{
+	const u32 row = s->width * pixel_size(s->format);
+
+	if (!buffer || !s->width || !s->height || s->offset % 64 || s->stride % 16 || s->stride < row || s->stride > 0xffff)
+		return -EINVAL;
+	if ((u64)s->offset + (u64)s->stride * (s->height - 1) + row > buffer->size)
+		return -EINVAL;
+	return 0;
+}
+
+static int check_job(const struct c5_2d_job *job, struct client *client, struct buffer *screen, struct target *target)
+{
+	const struct buffer *dst = find_buffer(client, job->dst.buffer, screen);
+	const bool across = job->turn == C5_2D_TURN_90 || job->turn == C5_2D_TURN_270;
+
+	if (job->op > C5_2D_MASK || job->turn > C5_2D_TURN_270 || job->alpha > 255 || job->colour > 0xffffff ||
+	    job->dst.format > C5_2D_RGB565 || !job->w || !job->h)
+		return -EINVAL;
+	if (check_surface(&job->dst, dst) || job->x + job->w > job->dst.width || job->y + job->h > job->dst.height)
+		return -EINVAL;
+	target->dst = dst->dma + job->dst.offset;
+	target->src = target->dst;
+	if (job->op != C5_2D_FILL) {
+		const struct buffer *src = find_buffer(client, job->src.buffer, screen);
+
+		if (job->src.format > C5_2D_A8 || (job->src.format == C5_2D_A8) != (job->op == C5_2D_MASK))
+			return -EINVAL;
+		if (check_surface(&job->src, src) || job->src_x + (across ? job->h : job->w) > job->src.width ||
+		    job->src_y + (across ? job->w : job->h) > job->src.height)
+			return -EINVAL;
+		target->src = src->dma + job->src.offset;
+	} else if (job->turn) {
+		return -EINVAL;
+	}
+	return 0;
+}
+
+static void sync(const struct buffer *buffer, dma_addr_t at, u32 length, enum dma_data_direction direction)
+{
+	if (buffer->pages)
+		dma_sync_single_for_device(engine.dev, at, length, direction);
+	else /* no memory of Linux's own, which that is for */
+		dma_cache_wback_inv((unsigned long)buffer->cpu + (at - buffer->dma), length);
+}
+
+/* the processor's cache is not the engine's: write back, and forget, what it has of these rows */
+static void sync_rows(struct client *client, const struct c5_2d_surface *s, u32 x, u32 y, u32 w, u32 h, bool written)
+{
+	const enum dma_data_direction direction = written ? DMA_BIDIRECTIONAL : DMA_TO_DEVICE;
+	const u32 pixel = pixel_size(s->format), length = w * pixel;
+	const struct buffer *buffer;
+	dma_addr_t at;
+
+	if (s->buffer == C5_2D_SCREEN)
+		return; /* nobody maps that one cached */
+	buffer = &client->buffers[s->buffer - 1];
+	at = buffer->dma + s->offset + y * s->stride + x * pixel;
+	if (length * 2 > s->stride) {
+		sync(buffer, at, (h - 1) * s->stride + length, direction);
+		return;
+	}
+	for (; h; h--, at += s->stride)
+		sync(buffer, at, length, direction);
+}
+
+static void find_screen(struct buffer *screen)
+{
+	const struct fb_info *info = READ_ONCE(registered_fb[0]);
+
+	/* in the memory set aside for it at the start, where it stays */
+	screen->dma = info ? info->fix.smem_start : 0;
+	screen->size = info ? info->fix.smem_len : 0;
+}
+
+/* The second picture: where it is, and its size or 0 */
+static u32 find_spare(phys_addr_t *at)
+{
+	const struct fb_info *info = READ_ONCE(registered_fb[0]);
+	u32 picture;
+
+	if (!info)
+		return 0;
+	picture = info->var.yres * info->fix.line_length;
+	*at = info->fix.smem_start + picture;
+	if (!picture || info->var.yoffset || info->fix.smem_len < 2 * picture || !PAGE_ALIGNED(*at) || *at + picture > HIGHMEM_START)
+		return 0;
+	return picture & PAGE_MASK;
+}
+
+static bool room_for(unsigned int slots)
+{
+	/* one slot stays free: the engine still waits in the last one of the job before */
+	return engine.broken ||
+	       (READ_ONCE(engine.slots_used) + slots < SLOTS - 1 && engine.submitted - READ_ONCE(engine.done) < MAX_PENDING - 1);
+}
+
+static long submit(struct client *client, struct c5_2d_submit __user *argument)
+{
+	struct c5_2d_submit request;
+	struct c5_2d_job *jobs;
+	struct target *targets;
+	struct buffer screen;
+	unsigned int i;
+	long result = 0;
+
+	if (copy_from_user(&request, argument, sizeof(request)))
+		return -EFAULT;
+	if (!request.count || request.count > MAX_JOBS)
+		return -EINVAL;
+	jobs = memdup_user(u64_to_user_ptr(request.jobs), request.count * sizeof(*jobs));
+	if (IS_ERR(jobs))
+		return PTR_ERR(jobs);
+	targets = kmalloc_array(request.count, sizeof(*targets), GFP_KERNEL);
+	if (!targets) {
+		kfree(jobs);
+		return -ENOMEM;
+	}
+
+	find_screen(&screen);
+	mutex_lock(&client->lock);
+	for (i = 0; i < request.count && !result; i++)
+		result = check_job(&jobs[i], client, &screen, &targets[i]);
+	for (i = 0; i < request.count && !result; i++) {
+		const struct c5_2d_job *job = &jobs[i];
+		const bool across = job->turn == C5_2D_TURN_90 || job->turn == C5_2D_TURN_270;
+
+		if (job->op != C5_2D_FILL)
+			sync_rows(client, &job->src, job->src_x, job->src_y, across ? job->h : job->w, across ? job->w : job->h, false);
+		sync_rows(client, &job->dst, job->x, job->y, job->w, job->h, true);
+	}
+	if (!result) {
+		mutex_lock(&engine.submit_lock);
+		if (!wait_event_timeout(engine.progress, room_for(request.count), 2 * HZ))
+			engine.broken = true;
+		if (engine.broken)
+			result = -EIO;
+		else
+			request.fence = engine_submit(jobs, targets, request.count);
+		mutex_unlock(&engine.submit_lock);
+	}
+	for (i = 0; i < request.count && !result; i++) {
+		find_buffer(client, jobs[i].dst.buffer, &screen)->fence = request.fence;
+		if (jobs[i].op != C5_2D_FILL)
+			find_buffer(client, jobs[i].src.buffer, &screen)->fence = request.fence;
+	}
+	mutex_unlock(&client->lock);
+	kfree(targets);
+	kfree(jobs);
+	if (!result && copy_to_user(argument, &request, sizeof(request)))
+		result = -EFAULT;
+	return result;
+}
+
+/* Under the client's lock */
+static void free_buffer(struct buffer *buffer)
+{
+	/* What an engine that hangs still reads or writes can't be known: that memory is lost */
+	const int hangs = engine_wait(buffer->fence);
+
+	if (!buffer->pages) {
+		mutex_lock(&engine.submit_lock);
+		if (!hangs)
+			engine.spare = NULL;
+		mutex_unlock(&engine.submit_lock);
+	} else if (!hangs) {
+		dma_unmap_single(engine.dev, buffer->dma, buffer->size, DMA_BIDIRECTIONAL);
+		free_pages_exact(buffer->cpu, buffer->size);
+	}
+	buffer->size = 0;
+}
+
+static long allocate(struct client *client, struct c5_2d_alloc __user *argument)
+{
+	struct c5_2d_alloc request;
+	struct buffer *buffer = NULL;
+	phys_addr_t spare;
+	long result = 0;
+	u32 size;
+	int i;
+
+	if (copy_from_user(&request, argument, sizeof(request)))
+		return -EFAULT;
+	if (!request.size || request.size > MAX_BUFFER_SIZE || request.flags & ~C5_2D_SPARE_PICTURE)
+		return -EINVAL;
+	size = PAGE_ALIGN(request.size);
+	mutex_lock(&client->lock);
+	for (i = 0; i < MAX_BUFFERS && !buffer; i++)
+		if (!client->buffers[i].size)
+			buffer = &client->buffers[i];
+	if (!buffer) {
+		result = -ENOSPC;
+		goto out;
+	}
+	if (request.flags & C5_2D_SPARE_PICTURE) {
+		if (size > find_spare(&spare)) {
+			result = -ENODEV;
+			goto out;
+		}
+		mutex_lock(&engine.submit_lock);
+		if (engine.spare)
+			result = -EBUSY;
+		else
+			engine.spare = buffer;
+		mutex_unlock(&engine.submit_lock);
+		if (result)
+			goto out;
+		buffer->pages = false;
+		buffer->cpu = phys_to_virt(spare);
+		buffer->dma = spare;
+		goto made;
+	}
+	buffer->pages = true;
+	buffer->cpu = alloc_pages_exact(size, GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN);
+	if (!buffer->cpu) {
+		result = -ENOMEM;
+		goto out;
+	}
+	buffer->dma = dma_map_single(engine.dev, buffer->cpu, size, DMA_BIDIRECTIONAL);
+	if (dma_mapping_error(engine.dev, buffer->dma)) {
+		free_pages_exact(buffer->cpu, size);
+		result = -ENOMEM;
+		goto out;
+	}
+made:
+	buffer->size = size;
+	buffer->mappings = 0;
+	buffer->fence = READ_ONCE(engine.done);
+	buffer->client = client;
+	request.buffer = i;
+out:
+	mutex_unlock(&client->lock);
+	/* not under the lock, which mmap() takes under the one a page fault needs */
+	if (!result && copy_to_user(argument, &request, sizeof(request)))
+		result = -EFAULT; /* it goes with the file */
+	return result;
+}
+
+static long device_ioctl(struct file *file, unsigned int command, unsigned long argument)
+{
+	struct client *client = file->private_data;
+	void __user *user = (void __user *)argument;
+	struct buffer screen;
+	phys_addr_t spare;
+	u32 fence;
+
+	switch (command) {
+	case C5_2D_IOC_INFO: {
+		struct c5_2d_info info = {.version = C5_2D_VERSION, .max_jobs = MAX_JOBS, .max_buffer = MAX_BUFFER_SIZE};
+
+		find_screen(&screen);
+		info.screen_size = screen.size;
+		info.spare_size = find_spare(&spare);
+		return copy_to_user(user, &info, sizeof(info)) ? -EFAULT : 0;
+	}
+	case C5_2D_IOC_ALLOC:
+		return allocate(client, user);
+	case C5_2D_IOC_SUBMIT:
+		return submit(client, user);
+	case C5_2D_IOC_WAIT:
+		if (get_user(fence, (u32 __user *)user))
+			return -EFAULT;
+		if ((s32)(READ_ONCE(engine.submitted) - fence) < 0)
+			return -EINVAL;
+		return engine_wait(fence);
+	}
+	return -ENOTTY;
+}
+
+static void mapping_open(struct vm_area_struct *vma)
+{
+	struct buffer *buffer = vma->vm_private_data;
+
+	mutex_lock(&buffer->client->lock);
+	buffer->mappings++;
+	mutex_unlock(&buffer->client->lock);
+}
+
+static void mapping_close(struct vm_area_struct *vma)
+{
+	struct buffer *buffer = vma->vm_private_data;
+	struct client *client = buffer->client;
+
+	mutex_lock(&client->lock);
+	if (!--buffer->mappings)
+		free_buffer(buffer);
+	mutex_unlock(&client->lock);
+}
+
+static const struct vm_operations_struct mapping_operations = {
+	.open = mapping_open,
+	.close = mapping_close,
+};
+
+static int device_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct client *client = file->private_data;
+	const unsigned long size = vma->vm_end - vma->vm_start;
+	struct buffer *buffer;
+	int result = -EINVAL;
+
+	if (!vma->vm_pgoff || vma->vm_pgoff > MAX_BUFFERS)
+		return -EINVAL;
+	mutex_lock(&client->lock);
+	buffer = &client->buffers[vma->vm_pgoff - 1];
+	if (buffer->size && size <= buffer->size)
+		result = remap_pfn_range(vma, vma->vm_start, buffer->dma >> PAGE_SHIFT, size, vma->vm_page_prot);
+	if (!result) {
+		vm_flags_set(vma, VM_DONTCOPY); /* a forked program's child has no use for it */
+		vma->vm_private_data = buffer;
+		vma->vm_ops = &mapping_operations;
+		buffer->mappings++;
+	}
+	mutex_unlock(&client->lock);
+	return result;
+}
+
+static int device_open(struct inode *inode, struct file *file)
+{
+	struct client *client = kzalloc(sizeof(*client), GFP_KERNEL);
+
+	if (!client)
+		return -ENOMEM;
+	mutex_init(&client->lock);
+	file->private_data = client;
+	return 0;
+}
+
+/* Mappings hold the file open, so only buffers never mapped are left */
+static int device_release(struct inode *inode, struct file *file)
+{
+	struct client *client = file->private_data;
+	int i;
+
+	for (i = 0; i < MAX_BUFFERS; i++)
+		if (client->buffers[i].size)
+			free_buffer(&client->buffers[i]);
+	kfree(client);
+	return 0;
+}
+
+static const struct file_operations device_operations = {
+	.owner = THIS_MODULE,
+	.open = device_open,
+	.release = device_release,
+	.unlocked_ioctl = device_ioctl,
+	.mmap = device_mmap,
+	.llseek = no_llseek,
+};
+
+static struct miscdevice device = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "c5_2d",
+	.fops = &device_operations,
+	.mode = 0600,
+};
+
+static int clock_on(void)
+{
+	struct clk *mux = clk_get(NULL, "mux_g2d"), *mpll = clk_get(NULL, "mpll");
+	struct clk *divider = clk_get(NULL, "div_g2d"), *gate = clk_get(NULL, "gate_g2d");
+	int result;
+
+	if (IS_ERR(mux) || IS_ERR(mpll) || IS_ERR(divider) || IS_ERR(gate))
+		return -ENODEV;
+	result = clk_set_parent(mux, mpll);
+	if (!result)
+		result = clk_set_rate(divider, ENGINE_HZ);
+	if (!result)
+		result = clk_prepare_enable(divider);
+	if (!result)
+		result = clk_prepare_enable(gate);
+	if (!result)
+		dev_info(engine.dev, "engine clock %lu MHz\n", clk_get_rate(gate) / 1000000);
+	return result;
+}
+
+static int __init c5_2d_init(void)
+{
+	struct platform_device *platform;
+	void __iomem *gates;
+	u32 model, revision;
+	bool running;
+	int result, reg;
+
+	/* somebody else's list may be running on it */
+	gates = ioremap(CPM_CLKGR1, 4);
+	if (!gates)
+		return -ENOMEM;
+	running = !(readl(gates) & CLKGR1_G2D);
+	iounmap(gates);
+	if (running) {
+		pr_err("c5_2d: the 2D engine is in use already\n");
+		return -EBUSY;
+	}
+
+	mutex_init(&engine.submit_lock);
+	spin_lock_init(&engine.lock);
+	init_waitqueue_head(&engine.progress);
+	platform = platform_device_register_simple("c5_2d", -1, NULL, 0);
+	if (IS_ERR(platform))
+		return PTR_ERR(platform);
+	engine.dev = &platform->dev;
+	result = dma_set_mask_and_coherent(engine.dev, DMA_BIT_MASK(31)); /* above are its page tables */
+	if (result)
+		goto no_device;
+	engine.ring = dma_alloc_coherent(engine.dev, SLOTS * SLOT_SIZE, &engine.ring_dma, GFP_KERNEL);
+	if (!engine.ring) {
+		result = -ENOMEM;
+		goto no_device;
+	}
+	engine.regs = ioremap(ENGINE_BASE, 0x4000);
+	if (!engine.regs) {
+		result = -ENOMEM;
+		goto no_registers;
+	}
+	result = clock_on();
+	if (result)
+		goto no_clock;
+	udelay(100);
+	model = readl(engine.regs + HI_CHIP_MODEL);
+	revision = readl(engine.regs + HI_CHIP_REV);
+	if (model != 0x200 || revision != 0x4510) {
+		dev_err(engine.dev, "not the engine expected: model %x revision %x\n", model, revision);
+		result = -ENODEV;
+		goto no_clock;
+	}
+
+	writel(FSCALE_FULL | FSCALE_CMD_LOAD, engine.regs + HI_CLOCK_CONTROL);
+	writel(FSCALE_FULL, engine.regs + HI_CLOCK_CONTROL);
+	for (reg = MC_MEMORY_BASE_ADDR_FIRST; reg <= MC_MEMORY_BASE_ADDR_LAST; reg += 4)
+		writel(0, engine.regs + reg);
+	(void)readl(engine.regs + HI_INTR_ACKNOWLEDGE);
+	result = request_irq(ENGINE_IRQ, engine_irq, 0, "c5_2d", &engine);
+	if (result)
+		goto no_clock;
+	writel(~0u, engine.regs + HI_INTR_ENBL);
+
+	engine.wait = engine.ring;
+	put_wait(engine.ring);
+	engine.slot = 1;
+	wmb();
+	(void)READ_ONCE(engine.ring[3]);
+	writel(engine.ring_dma, engine.regs + FE_COMMAND_ADDRESS);
+	writel(FE_COMMAND_CONTROL_ENABLE | 2, engine.regs + FE_COMMAND_CONTROL);
+
+	/* From here on it reads the list for good, so nothing is given back, and a failure
+	 * leaves the module loaded but without its device. */
+	mutex_lock(&engine.submit_lock);
+	result = engine_wait(engine_submit(NULL, NULL, 0));
+	mutex_unlock(&engine.submit_lock);
+	if (!result)
+		result = misc_register(&device);
+	if (result)
+		dev_err(engine.dev, "not usable: %d\n", result);
+	else
+		dev_info(engine.dev, "2D engine GC%x revision %x is ready\n", model, revision);
+	return 0;
+
+no_clock:
+	/* a clock that is on stays on: cut off while it reads, the engine would take the bus with it */
+	iounmap(engine.regs);
+no_registers:
+	dma_free_coherent(engine.dev, SLOTS * SLOT_SIZE, engine.ring, engine.ring_dma);
+no_device:
+	platform_device_unregister(platform);
+	return result;
+}
+module_init(c5_2d_init);
+
+MODULE_LICENSE("GPL v2");
+MODULE_DESCRIPTION("2D engine of the X2600 in the FlashForge Creator 5");

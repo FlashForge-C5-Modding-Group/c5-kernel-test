@@ -44,7 +44,7 @@ done
 # CONFIG_DT_X2600_MODULE_BASE_DTS_FILE in config/c5.fragment
 cp "$HERE/dts/creator5_stock.dts" "$HERE/dts/creator5.dts" "$KSRC/module_drivers/dts/"
 # Drivers of our own (hooked into Kconfig/Makefile by patches/)
-cp "$HERE"/drivers/c5_mcu.c "$HERE"/drivers/c5_jz_pwm.c "$KSRC/module_drivers/drivers/misc/"
+cp "$HERE"/drivers/{c5_mcu.c,c5_jz_pwm.c,c5_2d.c,c5_2d.h,gc200.h} "$KSRC/module_drivers/drivers/misc/"
 cp "$HERE"/drivers/panel-kx070.c "$KSRC/module_drivers/drivers/video/fbdev/ingenic/displays/"
 
 export PATH=$TC/bin:$PATH ARCH=mips CROSS_COMPILE=$CROSS
@@ -92,3 +92,5 @@ make -C "$KSRC" O="$OUT" -j"${JOBS:-$(nproc)}" modules
 mkdir -p "$OUT/c5-kexec"
 cp "$HERE"/kexec/c5_kexec_main.c "$HERE"/kexec/c5_kexec_tramp.S "$HERE"/kexec/Makefile "$OUT/c5-kexec/"
 make -C "$KSRC" O="$OUT" M="$OUT/c5-kexec" modules
+# The 2D engine's driver, next to it
+"${CROSS}objcopy" --strip-debug "$OUT/module_drivers/drivers/misc/c5_2d.ko" "$OUT/c5-kexec/c5_2d.ko"

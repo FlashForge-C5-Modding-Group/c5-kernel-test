@@ -96,6 +96,8 @@ CONFIG_C5_MCU=y
 # and MIDI. It owns the PWM controller, so Ingenic's PWM driver stays out.
 CONFIG_C5_JZ_PWM=y
 # CONFIG_PWM_INGENIC_V3 is not set
+# /dev/c5_2d, the 2D engine (drivers/c5_2d.c), for HappyScreen
+CONFIG_C5_2D=m
 # PC11 heartbeat as FlashForge's sys_start.sh does it (dts/creator5.dts)
 CONFIG_NEW_LEDS=y
 CONFIG_LEDS_CLASS=y
