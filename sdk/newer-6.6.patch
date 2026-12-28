@@ -1,0 +1,113 @@
+Ingenic's code for what changed between Linux 6.6.18 and 6.6.166. The kernel has
+MIN() and MAX() of its own now. The X2600 has no PCGCTL register, so the SDK has
+no name for it either.
+
+--- a/drivers/usb/dwc2/core_intr.c
++++ b/drivers/usb/dwc2/core_intr.c
+@@ -333,7 +333,6 @@ static void dwc2_handle_session_req_intr(struct dwc2_hsotg *hsotg)
+ void dwc2_wakeup_from_lpm_l1(struct dwc2_hsotg *hsotg, bool remotewakeup)
+ {
+ 	u32 glpmcfg;
+-	u32 pcgctl;
+ 	u32 dctl;
+ 
+ 	if (hsotg->lx_state != DWC2_L1) {
+@@ -348,9 +347,6 @@ void dwc2_wakeup_from_lpm_l1(struct dwc2_hsotg *hsotg, bool remotewakeup)
+ 		glpmcfg &= ~GLPMCFG_HIRD_THRES_MASK;
+ 		dwc2_writel(hsotg, glpmcfg, GLPMCFG);
+ 
+-		pcgctl = dwc2_readl(hsotg, PCGCTL);
+-		pcgctl &= ~PCGCTL_ENBL_SLEEP_GATING;
+-		dwc2_writel(hsotg, pcgctl, PCGCTL);
+ 
+ 		glpmcfg = dwc2_readl(hsotg, GLPMCFG);
+ 		if (glpmcfg & GLPMCFG_ENBESL) {
+--- a/module_drivers/drivers/clocksource/ingenic_core_ost.c
++++ b/module_drivers/drivers/clocksource/ingenic_core_ost.c
+@@ -481,8 +481,6 @@ static int __init ingenic_ost_init(struct device_node *np)
+ 	void __iomem *g_iobase = NULL;
+ 	void __iomem *core_iobase = NULL;
+ 	int irq = -1;
+-	struct property *prop;
+-	const unsigned int *vp;
+ 	unsigned int pv;
+ 	int index = 0;
+ 
+@@ -503,7 +501,7 @@ static int __init ingenic_ost_init(struct device_node *np)
+ 		return -EINVAL;
+ 	}
+ 
+-	of_property_for_each_u32(np, "cpu-ost-map", prop, vp, pv) {
++	of_property_for_each_u32(np, "cpu-ost-map", pv) {
+ 		if (index % 2) {
+ 			cpu_ost_map[index / 2].dev_base = (unsigned int)core_iobase + pv;
+ 		} else {
+--- a/module_drivers/drivers/irqchip/irq-ingenic-chip.c
++++ b/module_drivers/drivers/irqchip/irq-ingenic-chip.c
+@@ -342,8 +342,6 @@ static int __init ingenic_intc_of_init(struct device_node *node)
+ 	struct irq_domain *domain;
+ 	struct irq_chip_data *chip = &irq_chips->chip_data;
+ 	int irq;
+-	struct property *prop;
+-	const unsigned int *vp;
+ 	unsigned int pv;
+ 	int index = 0;
+ 
+@@ -363,7 +361,7 @@ static int __init ingenic_intc_of_init(struct device_node *node)
+ 
+ 	irq_chips->irq = irq;
+ 
+-	of_property_for_each_u32(node, "cpu-intc-map", prop, vp, pv) {
++	of_property_for_each_u32(node, "cpu-intc-map", pv) {
+ 		if (index % 2) {
+ 			cpu_intc_map[index / 2].dev_base = (unsigned int)iobase + pv;
+ 		} else {
+--- a/module_drivers/drivers/media/platform/ingenic-vcodec/helix/h264enc/slice.h
++++ b/module_drivers/drivers/media/platform/ingenic-vcodec/helix/h264enc/slice.h
+@@ -1,6 +1,7 @@
+ #ifndef __H264_SLICE_H__
+ #define __H264_SLICE_H__
+ 
++#include <linux/minmax.h>
+ #include "common.h"
+ 
+ enum slice_type_e {
+@@ -9,8 +10,6 @@ enum slice_type_e {
+ 	M_SLICE_TYPE_I  = 2,
+ };
+ 
+-#define MAX(X, Y) ((X) >= (Y) ? (X) : (Y))
+-#define MIN(X, Y) ((X) <= (Y) ? (X) : (Y))
+ 
+ #define QP_MAX_SPEC             (51)
+ 
+--- a/module_drivers/drivers/pinctrl/pinctrl-ingenic.c
++++ b/module_drivers/drivers/pinctrl/pinctrl-ingenic.c
+@@ -638,14 +638,14 @@ static int ingenic_gpio_direction_input(struct gpio_chip *chip,
+                                         unsigned pin)
+ {
+ 	BUG_ON(pin > chip->ngpio);
+-	return pinctrl_gpio_direction_input(chip->base + pin);
++	return pinctrl_gpio_direction_input(chip, pin);
+ }
+ 
+ static int ingenic_gpio_direction_output(struct gpio_chip *chip,
+         unsigned pin, int value)
+ {
+ 	ingenic_gpio_set(chip, pin, value);
+-	return pinctrl_gpio_direction_output(chip->base + pin);
++	return pinctrl_gpio_direction_output(chip, pin);
+ }
+ 
+ static int ingenic_gpio_to_irq(struct gpio_chip *chip,
+--- a/module_drivers/drivers/video/fbdev/ingenic/fb_stage_wip/dpu_ctrl.c
++++ b/module_drivers/drivers/video/fbdev/ingenic/fb_stage_wip/dpu_ctrl.c
+@@ -2020,8 +2020,6 @@ static int dpu_comp_layerdesc_setup_layer(struct dpu_ctrl *dctrl, struct ingenic
+ 		lay_cfg->src_crop_h = lay_cfg->source_h;
+ 	}
+ 
+-#define MIN(a,b) ((a) > (b)? (b):(a))
+-#define MAX(a,b) ((a) > (b)? (a):(b))
+ 	/* If crop != scale , enable scale. Ensure:
+ 	   crop-size (for disable scale) or scale-size (for enable scale) <= screen-size
+ 	*/

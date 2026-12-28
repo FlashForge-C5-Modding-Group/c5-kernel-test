@@ -1,0 +1,295 @@
+Reading the time: one register instead of three, no lock, no system call.
+
+Ingenic's clocksource took a lock shared by both cores with interrupts off and
+read the 64-bit counter's halves until they fit. sched_clock did the same after
+a fourth read. The low half is enough: it wraps every 179 s, which timekeeping
+and sched_clock handle for 32-bit counters.
+
+The timer's page is mapped into programs next to the vDSO data, read-only, as a
+GIC's would be, so clock_gettime() and gettimeofday() read it themselves.
+
+The counter no longer stops with the clocksource: sched_clock runs on it.
+
+--- a/arch/mips/Kconfig
++++ b/arch/mips/Kconfig
+@@ -1104,7 +1104,7 @@ config CSRC_SB1250
+ 	bool
+ 
+ config MIPS_CLOCK_VSYSCALL
+-	def_bool CSRC_R4K || CLKSRC_MIPS_GIC
++	def_bool CSRC_R4K || CLKSRC_MIPS_GIC || CLKSRC_INGENIC_CORE_OST
+ 
+ config GPIO_TXX9
+ 	select GPIOLIB
+--- a/arch/mips/include/asm/vdso.h
++++ b/arch/mips/include/asm/vdso.h
+@@ -55,4 +55,7 @@ union mips_vdso_data {
+ 	u8 page[PAGE_SIZE];
+ };
+ 
++/* The Ingenic global timer's registers, 0 when there is none to map */
++extern unsigned long mips_vdso_ost_phys;
++
+ #endif /* __ASM_VDSO_H */
+--- a/arch/mips/include/asm/vdso/clocksource.h
++++ b/arch/mips/include/asm/vdso/clocksource.h
+@@ -4,6 +4,7 @@
+ 
+ #define VDSO_ARCH_CLOCKMODES	\
+ 	VDSO_CLOCKMODE_R4K,	\
+-	VDSO_CLOCKMODE_GIC
++	VDSO_CLOCKMODE_GIC,	\
++	VDSO_CLOCKMODE_INGENIC_OST
+ 
+ #endif /* __ASM_VDSOCLOCKSOURCE_H */
+--- a/arch/mips/include/asm/vdso/gettimeofday.h
++++ b/arch/mips/include/asm/vdso/gettimeofday.h
+@@ -183,6 +183,16 @@ static __always_inline u64 read_gic_count(const struct vdso_data *data)
+ 
+ #endif
+ 
++#ifdef CONFIG_CLKSRC_INGENIC_CORE_OST
++
++/* G_OSTCNTL, as ingenic_core_ost.c reads it */
++static __always_inline u64 read_ingenic_ost(const struct vdso_data *data)
++{
++	return get_ingenic_ost(data)[0x10 / sizeof(u32)];
++}
++
++#endif
++
+ static __always_inline u64 __arch_get_hw_counter(s32 clock_mode,
+ 						 const struct vdso_data *vd)
+ {
+@@ -193,6 +203,10 @@ static __always_inline u64 __arch_get_hw_counter(s32 clock_mode,
+ #ifdef CONFIG_CLKSRC_MIPS_GIC
+ 	if (clock_mode == VDSO_CLOCKMODE_GIC)
+ 		return read_gic_count(vd);
++#endif
++#ifdef CONFIG_CLKSRC_INGENIC_CORE_OST
++	if (clock_mode == VDSO_CLOCKMODE_INGENIC_OST)
++		return read_ingenic_ost(vd);
+ #endif
+ 	/*
+ 	 * Core checks mode already. So this raced against a concurrent
+@@ -205,7 +219,8 @@ static __always_inline u64 __arch_get_hw_counter(s32 clock_mode,
+ static inline bool mips_vdso_hres_capable(void)
+ {
+ 	return IS_ENABLED(CONFIG_CSRC_R4K) ||
+-	       IS_ENABLED(CONFIG_CLKSRC_MIPS_GIC);
++	       IS_ENABLED(CONFIG_CLKSRC_MIPS_GIC) ||
++	       IS_ENABLED(CONFIG_CLKSRC_INGENIC_CORE_OST);
+ }
+ #define __arch_vdso_hres_capable mips_vdso_hres_capable
+ 
+--- a/arch/mips/include/asm/vdso/vdso.h
++++ b/arch/mips/include/asm/vdso/vdso.h
+@@ -72,4 +72,14 @@ static inline void __iomem *get_gic(const struct vdso_data *data)
+ 
+ #endif /* CONFIG_CLKSRC_MIPS_GIC */
+ 
++#ifdef CONFIG_CLKSRC_INGENIC_CORE_OST
++
++/* The timer's page is mapped where a GIC's would be: a chip has one of them */
++static inline const volatile u32 *get_ingenic_ost(const struct vdso_data *data)
++{
++	return (const volatile u32 *)(((unsigned long)data & PAGE_MASK) - PAGE_SIZE);
++}
++
++#endif /* CONFIG_CLKSRC_INGENIC_CORE_OST */
++
+ #endif /* __ASSEMBLY__ */
+--- a/arch/mips/kernel/process.c
++++ b/arch/mips/kernel/process.c
+@@ -693,7 +693,7 @@ unsigned long mips_stack_top(void)
+ 	if (current->thread.abi) {
+ 		top -= PAGE_ALIGN(current->thread.abi->vdso->size);
+ 		top -= PAGE_SIZE;
+-		top -= mips_gic_present() ? PAGE_SIZE : 0;
++		top -= mips_gic_present() || mips_vdso_ost_phys ? PAGE_SIZE : 0;
+ 
+ 		/* Space to randomize the VDSO base */
+ 		if (current->flags & PF_RANDOMIZE)
+--- a/arch/mips/kernel/vdso.c
++++ b/arch/mips/kernel/vdso.c
+@@ -27,6 +27,8 @@
+ static union mips_vdso_data mips_vdso_data __page_aligned_data;
+ struct vdso_data *vdso_data = mips_vdso_data.data;
+ 
++unsigned long mips_vdso_ost_phys __ro_after_init;
++
+ /*
+  * Mapping for the VDSO data/GIC pages. The real pages are mapped manually, as
+  * what we map and where within the area they are mapped is determined at
+@@ -90,7 +92,7 @@ int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp)
+ {
+ 	struct mips_vdso_image *image = current->thread.abi->vdso;
+ 	struct mm_struct *mm = current->mm;
+-	unsigned long gic_size, vvar_size, size, base, data_addr, vdso_addr, gic_pfn, gic_base;
++	unsigned long gic_size, vvar_size, size, base, data_addr, vdso_addr, gic_pfn = 0, gic_base;
+ 	struct vm_area_struct *vma;
+ 	int ret;
+ 
+@@ -117,7 +119,7 @@ int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp)
+ 	 * only map a page even though the total area is 64K, as we only need
+ 	 * the counter registers at the start.
+ 	 */
+-	gic_size = mips_gic_present() ? PAGE_SIZE : 0;
++	gic_size = mips_gic_present() || mips_vdso_ost_phys ? PAGE_SIZE : 0;
+ 	vvar_size = gic_size + PAGE_SIZE;
+ 	size = vvar_size + image->size;
+ 
+@@ -158,8 +160,12 @@ int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp)
+ 
+ 	/* Map GIC user page. */
+ 	if (gic_size) {
+-		gic_base = (unsigned long)mips_gic_base + MIPS_GIC_USER_OFS;
+-		gic_pfn = PFN_DOWN(__pa(gic_base));
++		if (mips_vdso_ost_phys) {
++			gic_pfn = PFN_DOWN(mips_vdso_ost_phys);
++		} else if (mips_gic_present()) {
++			gic_base = (unsigned long)mips_gic_base + MIPS_GIC_USER_OFS;
++			gic_pfn = PFN_DOWN(__pa(gic_base));
++		}
+ 
+ 		ret = io_remap_pfn_range(vma, base, gic_pfn, gic_size,
+ 					 pgprot_noncached(vma->vm_page_prot));
+--- a/module_drivers/drivers/clocksource/ingenic_core_ost.c
++++ b/module_drivers/drivers/clocksource/ingenic_core_ost.c
+@@ -40,6 +40,7 @@
+ #include <linux/cpu.h>
+ #include <linux/delay.h>
+ 
++#include <asm/vdso.h>
+ #include <dt-bindings/interrupt-controller/mips-irq.h>
+ 
+ #define OSTCCR 0x00
+@@ -120,48 +121,18 @@ struct core_ost_chip {
+ 	int irq;
+ } g_core_ost;
+ 
+-static raw_spinlock_t clocksource_lock;
+-
+-static u64 core_clocksource_get_cycles(struct clocksource *cs)
+-{
+-	union clycle_type {
+-		u64 cycle64;
+-		unsigned int cycle32[2];
+-	} cycle;
+-	struct tmr_src *tmr = container_of(cs, struct tmr_src, cs);
+-	unsigned long flags;
+-	raw_spin_lock_irqsave(&clocksource_lock, flags);
+-	void __iomem *iobase = tmr->iobase;
+-
+-	do {
+-		cycle.cycle32[1] = ost_readl(iobase + G_OSTCNTH);
+-		cycle.cycle32[0] = ost_readl(iobase + G_OSTCNTL);
+-	} while (cycle.cycle32[1] != ost_readl(iobase + G_OSTCNTH));
+-	raw_spin_unlock_irqrestore(&clocksource_lock, flags);
+-
+-	return cycle.cycle64;
+-}
++/*
++ * The low half of the counter is all that is read: one register, so no lock
++ * and nothing to put together. It wraps every 179 s at 24 MHz, which the
++ * timekeeping and sched_clock code allow for (they know it has 32 bits).
++ */
++static void __iomem *ost_counter __ro_after_init;
+ 
+-static int tmr_src_enable(struct clocksource *cs)
++static u64 notrace core_clocksource_get_cycles(struct clocksource *cs)
+ {
+-	struct tmr_src *tmr = container_of(cs, struct tmr_src, cs);
+-	void __iomem *iobase = tmr->iobase;
+-	unsigned long flags;
+-	ost_lock(tmr->lock, flags);
+-	ost_writel(1, iobase + G_OSTER);
+-	ost_unlock(tmr->lock, flags);
+-	return 0;
++	return readl_relaxed(ost_counter);
+ }
+ 
+-static  void tmr_src_disable(struct clocksource *cs)
+-{
+-	struct tmr_src *tmr = container_of(cs, struct tmr_src, cs);
+-	void __iomem *iobase = tmr->iobase;
+-	unsigned long flags;
+-	ost_lock(tmr->lock, flags);
+-	ost_writel(0, iobase + G_OSTER);
+-	ost_unlock(tmr->lock, flags);
+-}
+ static  void tmr_src_suspend(struct clocksource *cs)
+ {
+ 	struct tmr_src *tmr = container_of(cs, struct tmr_src, cs);
+@@ -192,26 +163,18 @@ static struct tmr_src g_tmr_src = {
+ 		.name       = "jz_clocksource",
+ 		.rating     = 400,
+ 		.read       = core_clocksource_get_cycles,
+-		.mask       = 0x7FFFFFFFFFFFFFFFULL,
++		.mask       = CLOCKSOURCE_MASK(32),
+ 		.shift      = 10,
+ 		.flags      = CLOCK_SOURCE_WATCHDOG | CLOCK_SOURCE_IS_CONTINUOUS,
+-		.enable         = tmr_src_enable,
+-		.disable        = tmr_src_disable,
++		.vdso_clock_mode = VDSO_CLOCKMODE_INGENIC_OST,
+ 		.suspend        = tmr_src_suspend,
+ 		.resume         = tmr_src_resume,
+ 	}
+ };
+ 
+-static unsigned long long sched_clock(void)
++static u64 notrace ost_sched_clock(void)
+ {
+-	struct tmr_src *tmr = &g_tmr_src;
+-	if (!tmr->iobase) {
+-		return 0LL;
+-	}
+-	if (!ost_readl(tmr->iobase + G_OSTER)) {
+-		return 0LL;
+-	}
+-	return ((u64)core_clocksource_get_cycles(&tmr->cs)); // * tmr_src.cs.mult) >> tmr_src.cs.shift;
++	return readl_relaxed(ost_counter);
+ }
+ 
+ void __init core_clocksource_init(struct core_ost_chip *core_ost, struct tmr_src *tmr)
+@@ -229,15 +192,19 @@ void __init core_clocksource_init(struct core_ost_chip *core_ost, struct tmr_src
+ 
+ 	hz = core_ost->rate;
+ 
+-	raw_spin_lock_init(&clocksource_lock);
+-
+ 	raw_spin_lock_init(&tmr->lock);
+ 	ost_writel(0, iobase + G_OSTER);
+ 	ost_writel(CSRDIV(CLK_DIV), iobase + OSTCCR);
+ 	ost_writel(1, iobase + G_OSTCR);
++	/* never stopped: sched_clock runs on it whatever the clocksource is */
++	ost_writel(1, iobase + G_OSTER);
++	ost_counter = iobase + G_OSTCNTL;
+ 
++	if (!mips_vdso_ost_phys) {
++		tmr->cs.vdso_clock_mode = VDSO_CLOCKMODE_NONE;
++	}
+ 	clocksource_register_hz(&tmr->cs, hz);
+-	sched_clock_register(sched_clock, 64, hz);
++	sched_clock_register(ost_sched_clock, 32, hz);
+ }
+ 
+ static int core_timerevent_set_next_event(unsigned long evt,
+@@ -483,6 +450,7 @@ static int __init ingenic_ost_init(struct device_node *np)
+ 	int irq = -1;
+ 	unsigned int pv;
+ 	int index = 0;
++	struct resource res;
+ 
+ 	g_iobase = of_io_request_and_map(np, 0, "ost");
+ 	if (g_iobase == NULL) {
+@@ -524,6 +492,9 @@ static int __init ingenic_ost_init(struct device_node *np)
+ 	}
+ 
+ 	tmr->iobase = g_iobase;
++	if (!of_address_to_resource(np, 0, &res)) {
++		mips_vdso_ost_phys = res.start;
++	}
+ 	core_ost->iobase = core_iobase;
+ 	core_ost->irq = irq;
+ 

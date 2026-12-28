@@ -7,8 +7,8 @@ CONFIG_EXT4_FS_POSIX_ACL=y
 CONFIG_OVERLAY_FS=y
 CONFIG_FUSE_FS=y
 CONFIG_EXFAT_FS=y
-CONFIG_NTFS_FS=y
-CONFIG_NTFS_RW=y
+# 6.6.166 no longer has the old driver; this one also mounts "ntfs", read-only
+CONFIG_NTFS3_FS=y
 # Code pages for FAT short names on USB sticks: the Western ones. FlashForge's
 # kernel also has every CJK, Cyrillic and Mac one (~500 KB of tables in RAM).
 CONFIG_NLS_CODEPAGE_850=y

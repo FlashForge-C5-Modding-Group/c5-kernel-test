@@ -1,0 +1,44 @@
+X2600: PE00 to PE20 choose and enable their pull with other registers than the
+rest of the pins. Without this a pull-up there became a pull-down, and a
+pull-down became none. From Ingenic's 5.10 SDK (v5.0).
+
+--- a/module_drivers/drivers/pinctrl/pinctrl-ingenic.c
++++ b/module_drivers/drivers/pinctrl/pinctrl-ingenic.c
+@@ -235,6 +235,21 @@ static void ingenic_gpio_set_pull(struct ingenic_gpio_chip *chip,
+ 
+ 	/*1. try pull_up pull_down hiz settings first.*/
+ 	if (priv->pull_tristate) {
++#ifdef CONFIG_SOC_X2600
++		/* PE00 to PE20 have one bit to choose the pull and one to enable it */
++		if (chip->idx == 4 && (pins & 0x1fffff)) {
++			if (state == INGENIC_GPIO_PULLUP) {
++				ingenic_gpio_writel(chip, PEPSS, pins);
++				ingenic_gpio_writel(chip, PEPES, pins);
++			} else if (state == INGENIC_GPIO_PULLDOWN) {
++				ingenic_gpio_writel(chip, PEPSC, pins);
++				ingenic_gpio_writel(chip, PEPES, pins);
++			} else if (state == INGENIC_GPIO_HIZ) {
++				ingenic_gpio_writel(chip, PEPEC, pins);
++			}
++			return;
++		}
++#endif
+ 		if (state == INGENIC_GPIO_PULLUP) {
+ 			ingenic_gpio_writel(chip, PxPDC, pins);
+ 			ingenic_gpio_writel(chip, PxPUS, pins);
+--- a/module_drivers/drivers/pinctrl/pinctrl-ingenic.h
++++ b/module_drivers/drivers/pinctrl/pinctrl-ingenic.h
+@@ -97,6 +97,13 @@ enum gpio_function {
+ 	#define PxPDS       0x94    /* PORT PULL-DOWN State Register Set */
+ 	#define PxPDC       0x98    /* PORT PULL-DOWN State Register Clear */
+ 
++#ifdef CONFIG_SOC_X2600
++	#define PEPES       0x84    /* PE00 to PE20: PULL Enable Register Set */
++	#define PEPEC       0x88    /* PULL Enable Register Clear */
++	#define PEPSS       0x94    /* PULL Selection Register Set: up */
++	#define PEPSC       0x98    /* PULL Selection Register Clear: down */
++#endif
++
+ #elif defined(CONFIG_SOC_X2500)
+ 	/* Soc Secial. T40/X2500 s.*/
+ 	#define PxPU        0x110   /* PORT PULL-UP State Register */

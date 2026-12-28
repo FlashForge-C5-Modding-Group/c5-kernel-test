@@ -157,6 +157,41 @@ make -C /path/to/kernel-5.10 O=/path/to/stock-config-tree M=$PWD/kexec \
      ARCH=mips CROSS_COMPILE=mips-xburst2-linux-gnu- modules
 ```
 
+## Kernel 6.6.166 (this branch)
+
+Ingenic's 6.6 SDK is Linux 6.6.18 with the real-time patches, which this board
+doesn't use. This branch puts Ingenic's own changes on Linux 6.6.166 instead,
+without the real-time patches. **It hasn't run on a printer yet.**
+
+```sh
+./prepare.sh /path/to/ingenic-linux-kernel6.6-x2600-v1.0-20250221/kernel/kernel-6.6 ~/linux-c5
+./build.sh ~/linux-c5 /path/to/prebuilts/toolchains/mips-gcc720-glibc238 xImage
+```
+
+`prepare.sh` needs the SDK's kernel as it comes out of the archive. It downloads
+Linux 6.6.166 from kernel.org and adds:
+
+- `sdk/added.txt`: the files and folders only the SDK has, copied from it.
+- `sdk/changes.patch`: Ingenic's changes to Linux's own files, 58 of them.
+  They also ran a formatter over 154 others: those are left as they are.
+- `sdk/newer-6.6.patch`: what Ingenic's drivers need for 6.6.166.
+
+Beyond the patches the 6.6 kernel already had:
+
+- **`patches/0016`**: reading the time takes one register instead of three (four
+  for the scheduler) and no lock shared by both cores. Programs read it
+  themselves through the vDSO, without a system call.
+- **`patches/0017`**: pull-ups and pull-downs on PE00 to PE20, from Ingenic's
+  5.10 SDK. The 6.6 SDK sets them the wrong way round.
+- **`patches/0018`**: the serial driver sends with the port locked. Without it,
+  data written at the wrong moment waits until something else is written.
+- **`patches/0019`**: `ntfs3` also mounts as `ntfs`, read-only unless it is
+  remounted. Linux 6.6.166 no longer has the old NTFS driver.
+
+Not taken from the 5.10 SDK: DMA for the serial ports and the display's layer
+composer (the Creator 5 uses neither), SD card slots, and locking for the JPEG
+hardware, which nothing in OpenCreator uses.
+
 ## Display on kernel 6.6
 
 The 6.6 build drives the touchscreen itself with Ingenic's framebuffer driver
@@ -234,16 +269,6 @@ touchscreen until a power cycle):
 - **In-chip power saving (LPS):** `CFG80211_DEFAULT_PS` is off.
 - **USB autosuspend:** `usbcore.autosuspend=-1` is built into the command line,
   so no USB device is ever runtime-suspended.
-
-Two rtw88 fixes from later 6.6 stable releases (6.6.23) that the SDK's 6.6.18
-lacks:
-
-- **`patches/0011`** (upstream `41a7acb7`): the RTL8821CU needs an extra
-  register access after each read and write, or the firmware upload fails when
-  the adapter comes back from idle (`failed to download firmware`, `failed to
-  leave ips state`), which dropped the link while roaming between access points.
-- **`patches/0012`** (upstream `e1dfa214`): loads the extra AGC table at the
-  right point of the chip setup, which caused beacon loss and disconnects.
 
 ## License
 

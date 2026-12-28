@@ -1,0 +1,35 @@
+uart: send with the port locked, as the serial core expects.
+
+The interrupt handler turned the transmit interrupt off after finding the
+buffer empty without holding the lock. A write from the other core in between
+saw the interrupt still on and left it at that, so its data stayed in the
+buffer until something else was written. Ingenic's 5.10 SDK has the same gap:
+its tx_lock only covers the register.
+
+--- a/module_drivers/drivers/tty/serial/ingenic_uart.c
++++ b/module_drivers/drivers/tty/serial/ingenic_uart.c
+@@ -777,6 +777,7 @@ static inline irqreturn_t serial_ingenic_irq(int irq, void *dev_id)
+ {
+ 	struct uart_ingenic_port *up = dev_id;
+ 	unsigned int iir, lsr;
++	unsigned long flags;
+ 	iir = serial_in(up, UART_IIR);
+ 	lsr = serial_in(up, UART_LSR);
+ 	if (iir & UART_IIR_NO_INT) {
+@@ -798,10 +799,16 @@ static inline irqreturn_t serial_ingenic_irq(int irq, void *dev_id)
+ 		if (lsr & UART_LSR_DR) {
+ 			receive_chars((unsigned long)up);
+ 		}
++		/*
++		 * As start_tx() is called: a write between finding the buffer
++		 * empty and turning the interrupt off would wait for the next.
++		 */
++		spin_lock_irqsave(&up->port.lock, flags);
+ 		check_modem_status(up);
+ 		if (lsr & UART_LSR_THRE) {
+ 			transmit_chars(up);
+ 		}
++		spin_unlock_irqrestore(&up->port.lock, flags);
+ 	}
+ 	return IRQ_HANDLED;
+ }

@@ -1,11 +1,11 @@
 #!/bin/bash
-# Builds a kernel for the FlashForge Creator 5 from Ingenic's X2600 kernel 6.6
-# SDK (Linux 6.6.18-rt), with swap, zram and ieee754=relaxed. See README.md.
+# Builds a kernel for the FlashForge Creator 5 from Linux 6.6.166 with Ingenic's
+# X2600 support (prepare.sh makes that source), with swap, zram and ieee754=relaxed. See README.md.
 #
 #   ./build.sh KERNEL_SRC TOOLCHAIN_DIR [make targets]
 #
-# KERNEL_SRC     kernel/kernel-6.6 from ingenic-linux-kernel6.6-x2600-v1.0-20250221
-# TOOLCHAIN_DIR  the SDK's prebuilts/toolchains/mips-gcc720-glibc238 (contains bin/)
+# KERNEL_SRC     what prepare.sh made
+# TOOLCHAIN_DIR  the 6.6 SDK's prebuilts/toolchains/mips-gcc720-glibc238 (contains bin/)
 # OUT            build folder, by default ~/c5-kernel-out-66 (a Linux file system builds faster)
 set -euo pipefail
 
@@ -21,13 +21,14 @@ die() { echo "build: $*" >&2; exit 1; }
 
 grep -q '^VERSION = 6$' "$KSRC/Makefile" && grep -q '^PATCHLEVEL = 6$' "$KSRC/Makefile" ||
     die "$KSRC is not Linux 6.6"
+grep -q '^SUBLEVEL = 166$' "$KSRC/Makefile" || die "$KSRC is not from prepare.sh"
 # Ingenic's SDK toolchain is mips-linux-gnu-, their standalone one mips-xburst2-linux-gnu-
 for prefix in mips-linux-gnu- mips-xburst2-linux-gnu-; do
     [ -x "$TC/bin/${prefix}gcc" ] && { CROSS=$prefix; break; }
 done
 [ -n "${CROSS:-}" ] || die "no mips-linux-gnu-gcc or mips-xburst2-linux-gnu-gcc in $TC/bin"
 
-# Changes Ingenic's SDK lacks, applied once to the SDK tree. A patch with a
+# Changes of our own, applied once to the source. A patch with a
 # NAME.skip-if file ("FILE TEXT") is left out when FILE already contains TEXT.
 for p in "$HERE"/patches/*.patch; do
     [ -f "$p" ] || continue
