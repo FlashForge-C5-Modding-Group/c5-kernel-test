@@ -292,8 +292,9 @@ The engine never stops reading its driver's memory, so the driver must not be
 loaded when another kernel is started: `c5-kexec.sh --go` refuses then. Switch
 it off first with `echo off > /usr/data/opencreator/2d-engine.state` and a reboot.
 
-All jobs of `c5_2d_test` come out right on 6.6.166, and HappyScreen scrolls its
-file list at 54 frames per second with the engine, 31 without.
+All jobs of `c5_2d_test` come out right on 6.6.166, scaling and video
+included, and HappyScreen scrolls its file list at 54 frames per second with the
+engine, 31 without.
 
 ## CPU fixes on kernel 6.6
 

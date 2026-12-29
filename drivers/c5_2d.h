@@ -13,6 +13,11 @@
 #define C5_2D_ARGB8888 1 /* its colours not multiplied by alpha */
 #define C5_2D_RGB565 2
 #define C5_2D_A8 3 /* a source for C5_2D_MASK only */
+/* Video, 16 bits a pixel, a source for C5_2D_SMOOTH only. As BT.601 has it: black is
+ * 16 and white 235, and what is outside of that is limited to it. Both .width and
+ * .src_x have to be even. */
+#define C5_2D_YUYV 4 /* what cameras and the X2600's JPEG decoder give */
+#define C5_2D_UYVY 5
 
 #define C5_2D_FILL 0  /* dst = colour */
 #define C5_2D_COPY 1  /* dst = src */
@@ -74,9 +79,26 @@ struct c5_2d_submit {
 	__u32 fence; /* out */
 };
 
+/* A part of a picture made larger or smaller: .src_w x .src_h of it become .job.w x .job.h.
+ * Drivers from before it was added say ENOTTY.
+ * Without flags every pixel is the nearest of the source, corners on corners. .job is as
+ * always but no C5_2D_FILL; .src_w is along the source's rows, also when it is turned.
+ * With C5_2D_SMOOTH pixels are mixed, which takes about three times as long, and .job
+ * has to be a C5_2D_COPY that is not turned. Colours of see-through pixels are mixed
+ * in as well. EINVAL also when it is too large: 800 wide may be from 1700 rows. */
+#define C5_2D_SMOOTH 1
+
+struct c5_2d_scale {
+	struct c5_2d_job job;
+	__u16 src_w, src_h;
+	__u32 flags;
+	__u32 fence; /* out */
+};
+
 #define C5_2D_IOC_INFO _IOR('2', 0, struct c5_2d_info)
 #define C5_2D_IOC_ALLOC _IOWR('2', 1, struct c5_2d_alloc)
 #define C5_2D_IOC_SUBMIT _IOWR('2', 2, struct c5_2d_submit)
 #define C5_2D_IOC_WAIT _IOW('2', 3, __u32) /* the fence. EIO: the engine hangs */
+#define C5_2D_IOC_SCALE _IOWR('2', 4, struct c5_2d_scale)
 
 #endif

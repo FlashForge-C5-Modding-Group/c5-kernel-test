@@ -44,13 +44,16 @@
 #define DE_SRC_SIZE 0x1214
 #define DE_SRC_COLOR_BG 0x1218
 #define DE_SRC_COLOR_FG 0x121c
-#define DE_STRETCH_FACTOR_LOW 0x1220
-#define DE_STRETCH_FACTOR_HIGH 0x1224
+#define DE_STRETCH_FACTOR_LOW 0x1220 /* source pixels for each, 16.16. To enlarge, STRETCH_BLT */
+#define DE_STRETCH_FACTOR_HIGH 0x1224 /* goes by DE_SRC_SIZE and the rectangle instead */
 #define DE_DEST_ADDRESS 0x1228
 #define DE_DEST_STRIDE 0x122c
 #define DE_DEST_ROTATION_CONFIG 0x1230
 #define DE_DEST_CONFIG 0x1234
 #define DE_DEST_CONFIG_BIT_BLT 0x2000
+#define DE_DEST_CONFIG_STRETCH_BLT 0x4000
+#define DE_DEST_CONFIG_HOR_FILTER_BLT 0x5000
+#define DE_DEST_CONFIG_VER_FILTER_BLT 0x6000
 #define DE_ROP 0x125c
 #define DE_ROP_SOURCE 0x30cccc
 #define DE_CLIP_TOP_LEFT 0x1260
@@ -64,6 +67,13 @@
 #define DE_ALPHA_MODES 0x1280
 #define DE_ALPHA_MODES_OVER 0x31000000 /* src * 1 + dst * (1 - src's alpha) */
 #define DE_ALPHA_MODES_SRC_SCALED 0x200
+#define DE_VR_CONFIG 0x1294 /* starts the filter: 0 across, 1 down. Both at once (2) only goes across here */
+#define DE_VR_SOURCE_IMAGE_LOW 0x1298 /* left, top: pixels outside are those at the edge */
+#define DE_VR_SOURCE_IMAGE_HIGH 0x129c
+#define DE_VR_SOURCE_ORIGIN_LOW 0x12a0 /* x, 16.16 */
+#define DE_VR_SOURCE_ORIGIN_HIGH 0x12a4
+#define DE_VR_TARGET_WINDOW_LOW 0x12a8
+#define DE_VR_TARGET_WINDOW_HIGH 0x12ac
 #define DE_DEST_ROTATION_HEIGHT 0x12b4
 #define DE_SRC_ROTATION_HEIGHT 0x12b8
 #define DE_ROT_ANGLE 0x12bc
@@ -76,12 +86,16 @@
 #define DE_COLOR_MULTIPLY_SRC_GLOBAL_ALPHA 0x100
 #define DE_PE_TRANSPARENCY 0x12d4
 #define DE_PE_CONTROL 0x12d8
+#define DE_VR_CONFIG_EX 0x12e4
 #define DE_PE_DITHER_LOW 0x12e8
 #define DE_PE_DITHER_HIGH 0x12ec
+#define DE_FILTER_KERNEL 0x1800
 
 #define DE_FORMAT_R5G6B5 0x4
 #define DE_FORMAT_X8R8G8B8 0x5
 #define DE_FORMAT_A8R8G8B8 0x6
+#define DE_FORMAT_YUY2 0x7 /* both read by the filter only, others give black */
+#define DE_FORMAT_UYVY 0x8
 #define DE_FORMAT_A8 0x10
 
 #endif
