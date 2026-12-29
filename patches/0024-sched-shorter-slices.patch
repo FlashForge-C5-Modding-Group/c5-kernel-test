@@ -1,0 +1,28 @@
+sched: slices of 0.4 ms on two cores instead of 1.4. A program that wakes up
+often waits for the running one's slice to end. With HRTICK that is on time, so
+shorter ones cost little here. They can be changed while the kernel runs.
+
+diff -ru a/kernel/sched/fair.c b/kernel/sched/fair.c
+--- a/kernel/sched/fair.c	2026-12-28 18:44:21.052692788 -0500
++++ b/kernel/sched/fair.c	2026-12-28 18:44:21.058161905 -0500
+@@ -20,6 +20,7 @@
+  *  Adaptive scheduling granularity, math enhancements by Peter Zijlstra
+  *  Copyright (C) 2007 Red Hat, Inc., Peter Zijlstra
+  */
++#include <linux/moduleparam.h>
+ #include <linux/energy_model.h>
+ #include <linux/mmap_lock.h>
+ #include <linux/hugetlb_inline.h>
+@@ -75,8 +76,10 @@
+  *
+  * (default: 0.70 msec * (1 + ilog(ncpus)), units: nanoseconds)
+  */
+-unsigned int sysctl_sched_base_slice			= 700000ULL;
+-static unsigned int normalized_sysctl_sched_base_slice	= 700000ULL;
++unsigned int sysctl_sched_base_slice			= 200000ULL;
++static unsigned int normalized_sysctl_sched_base_slice	= 200000ULL;
++/* /sys/module/kernel/parameters/sched_base_slice_ns, until a core goes off or on */
++core_param(sched_base_slice_ns, sysctl_sched_base_slice, uint, 0644);
+ 
+ /*
+  * After fork, child runs first. If set to 0 (default) then

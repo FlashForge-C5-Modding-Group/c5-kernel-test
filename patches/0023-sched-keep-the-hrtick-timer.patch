@@ -1,0 +1,62 @@
+sched: HRTICK stopped and set its timer again at every switch, 9 of 23 us. A
+timer that rings sooner than needed is left alone now: it sets itself again when
+the task running by then has some of its slice left.
+
+diff -ru a/kernel/sched/core.c b/kernel/sched/core.c
+--- a/kernel/sched/core.c	2026-12-28 18:00:48.176640445 -0500
++++ b/kernel/sched/core.c	2026-12-28 18:00:48.183563404 -0500
+@@ -852,6 +852,11 @@
+ 	delta = max_t(s64, delay, 10000LL);
+ 	rq->hrtick_time = ktime_add_ns(timer->base->get_time(), delta);
+ 
++	/* one that rings sooner looks at whoever runs then, and sets it again */
++	if (hrtimer_is_queued(timer) &&
++	    ktime_compare(hrtimer_get_expires(timer), rq->hrtick_time) <= 0)
++		return;
++
+ 	if (rq == this_rq())
+ 		__hrtick_restart(rq);
+ 	else
+@@ -6610,7 +6615,8 @@
+ 
+ 	schedule_debug(prev, !!sched_mode);
+ 
+-	if (sched_feat(HRTICK) || sched_feat(HRTICK_DL))
++	/* HRTICK's is left running: to set it again for every switch costs more */
++	if (sched_feat(HRTICK_DL))
+ 		hrtick_clear(rq);
+ 
+ 	local_irq_disable();
+diff -ru a/kernel/sched/fair.c b/kernel/sched/fair.c
+--- a/kernel/sched/fair.c	2026-12-28 18:00:48.175619788 -0500
++++ b/kernel/sched/fair.c	2026-12-28 18:00:48.186307529 -0500
+@@ -5541,13 +5541,11 @@
+ 
+ #ifdef CONFIG_SCHED_HRTICK
+ 	/*
+-	 * queued ticks are scheduled to match the slice, so don't bother
+-	 * validating it and just reschedule.
++	 * update_curr() has rescheduled if the slice is over. It may not be: the
++	 * timer can be from a task before this one, see task_tick_fair().
+ 	 */
+-	if (queued) {
+-		resched_curr(rq_of(cfs_rq));
++	if (queued)
+ 		return;
+-	}
+ 	/*
+ 	 * don't let the period tick interfere with the hrtick preemption
+ 	 */
+@@ -12723,6 +12721,12 @@
+ 		entity_tick(cfs_rq, se, queued);
+ 	}
+ 
++	if (queued) {
++		if (!test_tsk_need_resched(curr))
++			hrtick_start_fair(rq, curr);
++		return;
++	}
++
+ 	if (static_branch_unlikely(&sched_numa_balancing))
+ 		task_tick_numa(rq, curr);
+ 

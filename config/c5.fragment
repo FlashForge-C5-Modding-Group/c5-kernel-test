@@ -40,8 +40,7 @@ CONFIG_EXTRA_FIRMWARE="rtw88/rtw8821c_fw.bin"
 # CONFIG_CFG80211_DEFAULT_PS is not set
 # No closed vendor modules on 6.6, so no structure layouts to keep
 # CONFIG_DEBUG_SPINLOCK is not set
-# /sys/kernel/debug/sched: the scheduler's options, switchable while it runs
-CONFIG_SCHED_DEBUG=y
+# CONFIG_SCHED_DEBUG is not set
 # CONFIG_DEBUG_NOTIFIERS is not set
 # Boot messages on the touchscreen: c5-kexec.sh adds console=tty0 and fbcon=rotate,
 # OpenCreator's UI scripts hand the screen back before the UI starts

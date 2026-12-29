@@ -198,20 +198,39 @@ Beyond the patches the 6.6 kernel already had:
   `cpu.weight` 1000 and three busy threads at nice -20, as Klipper has, that
   overflowed and the group got the smallest share there is.
 
+- **`patches/0023`**: `HRTICK` stopped and set its timer again at every switch,
+  9 of 23 us. A timer that rings sooner than needed is left alone now.
+- **`patches/0024`**: slices of 0.4 ms instead of 1.4. They can be changed in
+  `/sys/module/kernel/parameters/sched_base_slice_ns`.
+- **`config/observe.fragment`**: no groups, tracing, pressure stall information,
+  allocator debugging or restartable sequences, which all ran on every switch or
+  page fault, and `JUMP_LABEL` for what can still be switched. zram gives the
+  room that memory limits were for.
+
 How late a program wakes up from a 1 ms sleep with both cores busy, 8,000 times:
 
 | | Over 1 ms late | Worst |
 | --- | --- | --- |
 | FlashForge's kernel, nice -20 | 39 | 10.5 ms |
-| This one, nice -20 | 30 | 1.9 ms |
+| This one, nice -20 | 0 | 0.5 to 0.9 ms |
 | FlashForge's kernel, nice 0 | 54 | 8.2 ms |
-| This one, nice 0 | 1,022 | 8.6 ms |
-| In a CPU group with Klipper, without `0022` | 464 to 653 | 455 to 842 ms |
+| This one, nice 0 | 25 to 49 | 9.4 to 12.0 ms |
+| With CPU groups, in Klipper's, without `0022` | 464 to 653 | 455 to 842 ms |
 | The same with `0022` | 134 to 171 | 2.4 to 2.8 ms |
 
-Still slower than FlashForge's kernel: switching to another thread and back (43
-instead of 24 us) and a new page of memory (5.6 instead of 3.9 us). Reading the
-clock is faster (170 instead of 675 ns).
+One trip through the kernel, in microseconds, the best of seven rounds:
+
+| | FlashForge's | This one |
+| --- | --- | --- |
+| Futex to another thread and back, one core | 9.2 | 8.3 to 8.5 |
+| `sched_yield()` to another thread and back | 1.7 | 3.8 |
+| A thread, started and ended | 74 | 117 to 119 |
+| `fork()`, exit and wait | 387 to 397 | 432 to 452 |
+| A new page of memory, written | 3.5 | 4.4 to 4.5 |
+| `clock_gettime()` | 0.68 to 0.76 | 0.17 to 0.18 |
+
+The short slices have a price: with both cores busy, a normal program's typical
+wakeup is 0.24 ms late instead of 0.07.
 
 Not taken from the 5.10 SDK: DMA for the serial ports and the display's layer
 composer (the Creator 5 uses neither), SD card slots, and locking for the JPEG
@@ -273,7 +292,8 @@ The engine never stops reading its driver's memory, so the driver must not be
 loaded when another kernel is started: `c5-kexec.sh --go` refuses then. Switch
 it off first with `echo off > /usr/data/opencreator/2d-engine.state` and a reboot.
 
-Not run on a printer yet.
+All jobs of `c5_2d_test` come out right on 6.6.166, and HappyScreen scrolls its
+file list at 54 frames per second with the engine, 31 without.
 
 ## CPU fixes on kernel 6.6
 
