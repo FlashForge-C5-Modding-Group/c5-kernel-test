@@ -18,17 +18,35 @@
  * .src_x have to be even. */
 #define C5_2D_YUYV 4 /* what cameras and the X2600's JPEG decoder give */
 #define C5_2D_UYVY 5
+#define C5_2D_INDEX8 6 /* a source only: a colour each of C5_2D_IOC_PALETTE. Not for C5_2D_SMOOTH */
 
 #define C5_2D_FILL 0  /* dst = colour */
 #define C5_2D_COPY 1  /* dst = src */
 #define C5_2D_BLEND 2 /* src over dst, by src's alpha times .alpha */
 #define C5_2D_MASK 3  /* colour over dst, by src's cover times .alpha */
+/* What follows came later: drivers from before it say EINVAL.
+ * As C5_2D_BLEND, and with a C5_2D_A8 as C5_2D_MASK, but with light: */
+#define C5_2D_ADD 4	 /* dst + src, up to white: a glow */
+#define C5_2D_SOFT_ADD 5 /* the same, but never quite white ("screen") */
+#define C5_2D_MULTIPLY 6 /* dst * src: a shadow, coloured glass */
+#define C5_2D_KEYED 7	 /* dst = src, but where src has .colour it is left alone: with
+			  * C5_2D_INDEX8 the value, not what the palette has for it. Not from C5_2D_RGB565 */
+#define C5_2D_XOR 8	 /* dst = dst ^ src */
+/* Without a source: */
+#define C5_2D_INVERT 9 /* dst = white - dst */
+#define C5_2D_TINT 10  /* colour over dst, by .alpha */
+/* dst = colour, from the top left to the bottom right pixel of .x, .y, .w, .h. With
+ * .turn C5_2D_MIRROR_X from the bottom left to the top right one. */
+#define C5_2D_LINE 11
 
 /* Clockwise. With 90 and 270 the part read of src is .h wide and .w high. */
 #define C5_2D_TURN_0 0
 #define C5_2D_TURN_90 1
 #define C5_2D_TURN_180 2
 #define C5_2D_TURN_270 3
+/* Added to one of these, and done after it. Drivers from before it say EINVAL. */
+#define C5_2D_MIRROR_X 4 /* left and right change places */
+#define C5_2D_MIRROR_Y 8
 
 #define C5_2D_SCREEN 0 /* the buffer that is the framebuffer's memory */
 
@@ -95,10 +113,17 @@ struct c5_2d_scale {
 	__u32 fence; /* out */
 };
 
+/* 0xAARRGGBB for each value of a C5_2D_INDEX8 pixel, for what the program submits from then
+ * on. There has to be one first. Drivers from before it was added say ENOTTY. */
+struct c5_2d_palette {
+	__u32 colours[256];
+};
+
 #define C5_2D_IOC_INFO _IOR('2', 0, struct c5_2d_info)
 #define C5_2D_IOC_ALLOC _IOWR('2', 1, struct c5_2d_alloc)
 #define C5_2D_IOC_SUBMIT _IOWR('2', 2, struct c5_2d_submit)
 #define C5_2D_IOC_WAIT _IOW('2', 3, __u32) /* the fence. EIO: the engine hangs */
 #define C5_2D_IOC_SCALE _IOWR('2', 4, struct c5_2d_scale)
+#define C5_2D_IOC_PALETTE _IOW('2', 5, struct c5_2d_palette)
 
 #endif

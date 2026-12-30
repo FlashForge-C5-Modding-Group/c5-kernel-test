@@ -35,7 +35,8 @@
 #define CPM_CLKGR1 0x10000028
 #define CLKGR1_G2D BIT(15)
 
-#define SLOT_SIZE 512 /* bytes of commands for a job */
+#define SLOT_SIZE 512 /* bytes of commands: what a job takes at most, or many that are alike */
+#define SLOT_WORDS (SLOT_SIZE / 4)
 #define SLOTS 128
 #define MAX_JOBS 32
 #define MAX_PENDING 28 /* submissions, each has one of the engine's 29 free events */
@@ -51,6 +52,15 @@
 #define BAND_SIZE (256 << 10) /* what lies between its two directions, part by part */
 #define MAX_STEPS 100
 
+#define STRIPE 64 /* bytes: a line of the engine's cache */
+/* A quarter turn goes a fifth faster in stripes that are as wide. Up to a panel's width, so
+ * that 32 of them fit in the ring. */
+#define MOST_STRIPES 31
+#define STRIPES_FROM 64 /* rows, for less it is not worth it */
+
+/* From here on the cache is cleaned as a whole, which takes as long as this many rows */
+#define MANY_ROWS 128
+
 struct buffer {
 	void *cpu;
 	dma_addr_t dma;
@@ -62,8 +72,14 @@ struct buffer {
 	struct client *client;
 };
 
+struct palette {
+	u32 serial; /* 0: there is none */
+	struct c5_2d_palette table;
+};
+
 struct client {
 	struct buffer buffers[MAX_BUFFERS]; /* number 1 is the first */
+	struct palette palette;
 	struct mutex lock;
 };
 
@@ -87,6 +103,9 @@ static struct engine {
 	wait_queue_head_t progress;
 
 	struct buffer *spare; /* who has the screen's second picture, under submit_lock */
+	u32 state[64]; /* what its registers from DE_SRC_ADDRESS on were last set to, */
+	u64 known;     /* those that were. Under submit_lock */
+	u32 palette, palettes; /* the serial of the one it has, and of the last. Under submit_lock */
 	void *band; /* made for the first that is scaled both ways, under submit_lock */
 	dma_addr_t band_dma;
 } engine;
@@ -135,8 +154,17 @@ static int engine_wait(u32 fence)
 	return engine.broken ? -EIO : 0;
 }
 
+/* Drawing registers keep their values, so only what changes is sent. This one starts the filter. */
 static u32 *put(u32 *at, u32 reg, u32 value)
 {
+	const u32 n = (reg - DE_SRC_ADDRESS) / 4;
+
+	if (reg >= DE_SRC_ADDRESS && n < ARRAY_SIZE(engine.state) && reg != DE_VR_CONFIG) {
+		if (engine.known & BIT_ULL(n) && engine.state[n] == value)
+			return at;
+		engine.known |= BIT_ULL(n);
+		engine.state[n] = value;
+	}
 	*at++ = CMD_LOAD_STATE | 1 << 16 | reg >> 2;
 	*at++ = value;
 	return at;
@@ -155,6 +183,8 @@ static u32 engine_format(u32 format)
 		return DE_FORMAT_YUY2;
 	case C5_2D_UYVY:
 		return DE_FORMAT_UYVY;
+	case C5_2D_INDEX8:
+		return DE_FORMAT_INDEX8;
 	default:
 		return DE_FORMAT_A8;
 	}
@@ -162,7 +192,28 @@ static u32 engine_format(u32 format)
 
 static u32 pixel_size(u32 format)
 {
-	return format == C5_2D_A8 ? 1 : format <= C5_2D_ARGB8888 ? 4 : 2;
+	return format == C5_2D_A8 || format == C5_2D_INDEX8 ? 1 : format <= C5_2D_ARGB8888 ? 4 : 2;
+}
+
+static bool is_video(u32 format)
+{
+	return format == C5_2D_YUYV || format == C5_2D_UYVY;
+}
+
+static bool has_source(const struct c5_2d_job *job)
+{
+	return job->op != C5_2D_FILL && job->op <= C5_2D_XOR;
+}
+
+static bool reads_target(const struct c5_2d_job *job)
+{
+	return job->op != C5_2D_FILL && job->op != C5_2D_COPY && job->op != C5_2D_LINE;
+}
+
+/* whether what is read lies on its side */
+static bool is_across(const struct c5_2d_job *job)
+{
+	return job->turn & 1;
 }
 
 /* What a slot has the engine do */
@@ -171,6 +222,7 @@ struct step {
 	u32 dst, src; /* where the surfaces start */
 	/* STEP_JOB */
 	const struct c5_2d_job *job;
+	const struct palette *palette; /* NULL: it needs none */
 	u16 src_w, src_h; /* read from src, 0: as many as are written */
 	/* STEP_KERNEL: source pixels for each, 16.16 */
 	u32 ratio;
@@ -182,21 +234,176 @@ struct step {
 	u16 x, y, w, h; /* in dst */
 };
 
-static u32 *put_job(u32 *at, const struct step *step)
+/* The commands of a submission, in as many slots as they take */
+struct list {
+	u32 *at, *start; /* in the slot that is being filled */
+	u32 *link;	 /* the one before ends with it, and it has to say how long this one is */
+	u32 length;	 /* of the first */
+	unsigned int slot, slots;
+	/* what is drawn and may still be in the engine's cache */
+	bool drawn, filter;
+	u32 dst, stride, format, size, from, to, turn;
+	u32 left, top, right, bottom; /* around those that were written without being read */
+};
+
+static void end_slot(struct list *l)
+{
+	const u32 length = (l->at - l->start) / 2;
+
+	if (l->link)
+		*l->link = CMD_LINK | length;
+	else
+		l->length = length;
+	l->slots++;
+}
+
+static void make_room(struct list *l, unsigned int words)
+{
+	u32 *link = l->at;
+
+	if (l->at - l->start + words + 2 <= SLOT_WORDS)
+		return;
+	l->slot = (l->slot + 1) % SLOTS;
+	l->at++;
+	*l->at++ = engine.ring_dma + l->slot * SLOT_SIZE;
+	end_slot(l);
+	l->link = link;
+	l->at = l->start = engine.ring + l->slot * SLOT_WORDS;
+}
+
+/* Has the engine finish what it draws and write it to memory before it goes on */
+#define FINISH_WORDS 12
+static void put_finish(struct list *l)
+{
+	u32 *at = l->at;
+
+	/* as libdrm's etnaviv test: a rectangle is only sure to be drawn with these after it */
+	at = put(at, 4, 0);
+	at = put(at, 4, 0);
+	at = put(at, 4, 0);
+	at = put(at, GL_FLUSH_CACHE, GL_FLUSH_CACHE_PE2D);
+	at = put(at, GL_SEMAPHORE_TOKEN, FE_TO_PE);
+	*at++ = CMD_STALL;
+	*at++ = FE_TO_PE;
+	l->at = at;
+	l->drawn = l->filter = false;
+}
+
+/* Jobs on one surface can follow each other in the cache. One that reads what another has
+ * drawn, or draws elsewhere, has to wait for it. So does one with another turn: the engine
+ * takes the new angle for what it is still drawing. And one that reads what is there, in a
+ * line of the cache that was only written to: it takes the pixels beside those for read. */
+static void keep_order(struct list *l, const struct step *step, u32 src_rows)
 {
 	const struct c5_2d_job *job = step->job;
+	const u32 size = job->dst.width | job->dst.height << 16;
+	const u32 from = step->dst + job->y * job->dst.stride, to = from + job->h * job->dst.stride;
+	const u32 src_from = step->src + job->src_y * job->src.stride, src_to = src_from + src_rows * job->src.stride;
+	const bool same = l->dst == step->dst && l->stride == job->dst.stride && l->format == job->dst.format && l->size == size &&
+			  l->turn == job->turn;
+
+	const u32 line = STRIPE / pixel_size(job->dst.format);
+	const u32 left = round_down(job->x, line), right = round_up(job->x + job->w, line);
+	const bool beside = reads_target(job) && left < l->right && l->left < right && job->y < l->bottom && l->top < job->y + job->h;
+
+	if (l->filter || (l->drawn && (!same || beside || (has_source(job) && src_from < l->to && l->from < src_to))))
+		put_finish(l);
+	if (!l->drawn)
+		l->left = l->right = l->top = l->bottom = 0;
+	if (!reads_target(job)) {
+		const bool first = !l->right;
+
+		l->left = first ? job->x : min_t(u32, l->left, job->x);
+		l->top = first ? job->y : min_t(u32, l->top, job->y);
+		l->right = max_t(u32, l->right, job->x + job->w);
+		l->bottom = max_t(u32, l->bottom, job->y + job->h);
+	}
+	l->from = l->drawn ? min(l->from, from) : from;
+	l->to = l->drawn ? max(l->to, to) : to;
+	l->dst = step->dst;
+	l->stride = job->dst.stride;
+	l->format = job->dst.format;
+	l->size = size;
+	l->turn = job->turn;
+	l->drawn = true;
+}
+
+static unsigned int stripes_of(const struct step *step)
+{
+	const struct c5_2d_job *job = step->job;
+	unsigned int stripes;
+	u32 wide;
+
+	if (step->kind != STEP_JOB || step->src_w || job->op != C5_2D_COPY || job->h < STRIPES_FROM ||
+	    (job->turn != C5_2D_TURN_90 && job->turn != C5_2D_TURN_270))
+		return 1;
+	wide = STRIPE / pixel_size(job->dst.format);
+	stripes = DIV_ROUND_UP(job->x % wide + job->w, wide);
+	return stripes <= MOST_STRIPES ? stripes : 1;
+}
+
+/* At most: one for the settings, and what the rectangles after the first take */
+#define RECTANGLE_WORDS 6
+static unsigned int slots_of(const struct step *step)
+{
+	return 1 + DIV_ROUND_UP((stripes_of(step) - 1) * RECTANGLE_WORDS, SLOT_WORDS - 2 - RECTANGLE_WORDS);
+}
+
+static u32 *put_rectangle(u32 *at, u32 src_x, u32 src_y, u32 x, u32 y, u32 w, u32 h)
+{
+	at = put(at, DE_SRC_ORIGIN, src_x | src_y << 16);
+	*at++ = CMD_DRAW_2D | 1 << 8;
+	*at++ = 0;
+	*at++ = x | y << 16;
+	*at++ = (x + w) | (y + h) << 16;
+	return at;
+}
+
+/* The engine leaves the last pixel out: that is a line of its own */
+static u32 *put_line(u32 *at, const struct c5_2d_job *job)
+{
+	const bool up = job->turn & C5_2D_MIRROR_X;
+	const u32 right = job->x + job->w - 1, bottom = job->y + job->h - 1;
+	const u32 from = up ? bottom : job->y, to = up ? job->y : bottom;
+
+	*at++ = CMD_DRAW_2D | 2 << 8;
+	*at++ = 0;
+	*at++ = job->x | from << 16;
+	*at++ = right | to << 16;
+	*at++ = right | to << 16;
+	*at++ = (right + 1) | to << 16;
+	return at;
+}
+
+static void put_job(struct list *l, const struct step *step)
+{
+	const struct c5_2d_job *job = step->job;
+	unsigned int stripes = stripes_of(step);
 	static const u32 angles[] = {0, 6, 5, 4};
-	const bool over = job->op == C5_2D_BLEND || job->op == C5_2D_MASK;
-	const bool mask = job->op == C5_2D_MASK;
-	const u32 format = engine_format(job->src.format);
+	/* what is mixed with what is there, and how */
+	static const u32 mixes[C5_2D_LINE + 1] = {
+		[C5_2D_BLEND] = DE_ALPHA_MODES_OVER, [C5_2D_MASK] = DE_ALPHA_MODES_OVER, [C5_2D_TINT] = DE_ALPHA_MODES_OVER,
+		[C5_2D_ADD] = DE_ALPHA_MODES_ADD, [C5_2D_SOFT_ADD] = DE_ALPHA_MODES_SOFT_ADD, [C5_2D_MULTIPLY] = DE_ALPHA_MODES_MULTIPLY,
+	};
+	/* one without a source gets its own place as one: a job never reads outside of what was checked */
+	const bool reads = has_source(job);
+	const struct c5_2d_surface *src = reads ? &job->src : &job->dst;
+	const bool line = job->op == C5_2D_LINE, keyed = job->op == C5_2D_KEYED;
+	const bool plain = line || job->op == C5_2D_TINT; /* its source is a colour */
+	const bool mask = reads && src->format == C5_2D_A8;
+	const u32 format = plain ? DE_FORMAT_MONOCHROME : engine_format(src->format);
 	const u32 colour = 0xff000000 | job->colour;
 	/* the clear value is in the target's own format, twice */
 	const u32 r = job->colour >> 16 & 255, g = job->colour >> 8 & 255, b = job->colour & 255;
 	const u32 fill = job->dst.format == C5_2D_RGB565 ? ((r >> 3) << 11 | (g >> 2) << 5 | b >> 3) * 0x10001 : colour;
-	const bool across = job->turn == C5_2D_TURN_90 || job->turn == C5_2D_TURN_270;
-	u32 command = job->op == C5_2D_FILL ? 0 : DE_DEST_CONFIG_BIT_BLT;
-	u32 modes = 0, multiply = 0, x, y, w = job->w, h = job->h; /* what is read, once turned */
-	u32 size = job->src.width | job->src.height << 16, ratio_x = 0, ratio_y = 0;
+	const bool across = is_across(job);
+	u32 command = job->op == C5_2D_FILL ? 0 : line ? DE_DEST_CONFIG_LINE : DE_DEST_CONFIG_BIT_BLT;
+	u32 rop = keyed ? DE_ROP_KEYED : job->op == C5_2D_XOR ? DE_ROP_XOR : job->op == C5_2D_INVERT ? DE_ROP_INVERT : DE_ROP_SOURCE;
+	/* of a pixel with a palette the engine compares its value, in the highest byte */
+	const u32 key = src->format == C5_2D_INDEX8 ? job->colour << 24 : job->colour;
+	const u32 key_high = src->format == C5_2D_INDEX8 ? key | 0xffffff : colour;
+	u32 *at, modes = mixes[job->op], multiply = 0, at_x, x, y, w = job->w, h = job->h; /* what is read, once turned */
+	u32 size = src->width | src->height << 16, ratio_x = 0, ratio_y = 0;
 
 	if (step->src_w) {
 		w = across ? step->src_h : step->src_w;
@@ -204,22 +411,22 @@ static u32 *put_job(u32 *at, const struct step *step)
 		command = DE_DEST_CONFIG_STRETCH_BLT;
 	}
 	/* where the part to read starts in the source once that is turned */
-	switch (job->turn) {
+	switch (job->turn & 3) {
 	case C5_2D_TURN_90:
-		x = job->src.height - job->src_y - w;
+		x = src->height - job->src_y - w;
 		y = job->src_x;
 		break;
 	case C5_2D_TURN_180:
-		x = job->src.width - job->src_x - w;
-		y = job->src.height - job->src_y - h;
+		x = src->width - job->src_x - w;
+		y = src->height - job->src_y - h;
 		break;
 	case C5_2D_TURN_270:
 		x = job->src_y;
-		y = job->src.width - job->src_x - h;
+		y = src->width - job->src_x - h;
 		break;
 	default:
-		x = job->src_x;
-		y = job->src_y;
+		x = reads ? job->src_x : job->x;
+		y = reads ? job->src_y : job->y;
 	}
 	if (step->src_w) {
 		/* corners on corners, and of a row for a single pixel the middle */
@@ -237,8 +444,9 @@ static u32 *put_job(u32 *at, const struct step *step)
 		}
 		size = w | h << 16;
 	}
-	if (over) {
-		modes = DE_ALPHA_MODES_OVER;
+	keep_order(l, step, step->src_w ? step->src_h : across ? job->w : job->h);
+	at = l->at;
+	if (modes) {
 		multiply = DE_COLOR_MULTIPLY_SRC;
 		if (job->alpha < 255) {
 			modes |= DE_ALPHA_MODES_SRC_SCALED;
@@ -246,31 +454,31 @@ static u32 *put_job(u32 *at, const struct step *step)
 		}
 	}
 
-	at = put(at, GL_PIPE_SELECT, 1);
 	at = put(at, DE_SRC_ADDRESS, step->src);
-	at = put(at, DE_SRC_STRIDE, job->src.stride);
-	at = put(at, DE_SRC_ROTATION_CONFIG, job->src.width);
+	at = put(at, DE_SRC_STRIDE, src->stride);
+	at = put(at, DE_SRC_ROTATION_CONFIG, src->width);
 	at = put(at, DE_SRC_CONFIG, format << 24 | (format & 15));
-	at = put(at, DE_SRC_ORIGIN, x | y << 16);
 	at = put(at, DE_SRC_SIZE, size);
-	at = put(at, DE_SRC_COLOR_BG, 0);
-	at = put(at, DE_SRC_COLOR_FG, 0);
+	at = put(at, DE_SRC_COLOR_BG, keyed ? key : plain ? colour : 0);
+	at = put(at, DE_SRC_COLOR_FG, plain ? colour : 0);
+	at = put(at, DE_SRC_COLOR_KEY_HIGH, keyed ? key_high : 0);
 	at = put(at, DE_STRETCH_FACTOR_LOW, ratio_x);
 	at = put(at, DE_STRETCH_FACTOR_HIGH, ratio_y);
 	at = put(at, DE_DEST_ADDRESS, step->dst);
 	at = put(at, DE_DEST_STRIDE, job->dst.stride);
 	at = put(at, DE_DEST_ROTATION_CONFIG, job->dst.width);
 	at = put(at, DE_DEST_CONFIG, engine_format(job->dst.format) | command);
-	at = put(at, DE_ROP, DE_ROP_SOURCE);
-	at = put(at, DE_CLIP_TOP_LEFT, job->x | job->y << 16);
-	at = put(at, DE_CLIP_BOTTOM_RIGHT, (job->x + job->w) | (job->y + job->h) << 16);
-	at = put(at, DE_CONFIG, 0);
+	at = put(at, DE_ROP, rop);
+	/* it is checked that a job stays inside of them */
+	at = put(at, DE_CLIP_TOP_LEFT, 0);
+	at = put(at, DE_CLIP_BOTTOM_RIGHT, min_t(u32, job->dst.width, 32767) | min_t(u32, job->dst.height, 32767) << 16);
+	at = put(at, DE_CONFIG, line ? 0 : (job->turn & C5_2D_MIRROR_X ? DE_CONFIG_MIRROR_X : 0) | (job->turn & C5_2D_MIRROR_Y ? DE_CONFIG_MIRROR_Y : 0));
 	at = put(at, DE_SRC_ORIGIN_FRACTION, 0);
-	at = put(at, DE_ALPHA_CONTROL, over);
+	at = put(at, DE_ALPHA_CONTROL, modes != 0);
 	at = put(at, DE_ALPHA_MODES, modes);
 	at = put(at, DE_DEST_ROTATION_HEIGHT, job->dst.height);
-	at = put(at, DE_SRC_ROTATION_HEIGHT, job->src.height);
-	at = put(at, DE_ROT_ANGLE, angles[job->turn]);
+	at = put(at, DE_SRC_ROTATION_HEIGHT, src->height);
+	at = put(at, DE_ROT_ANGLE, line ? 0 : angles[job->turn & 3]);
 	at = put(at, DE_CLEAR_PIXEL_VALUE32, colour);
 	at = put(at, DE_CLEAR_BYTE_MASK, 0xff);
 	at = put(at, DE_CLEAR_PIXEL_VALUE_LOW, fill);
@@ -279,18 +487,26 @@ static u32 *put_job(u32 *at, const struct step *step)
 	at = put(at, DE_GLOBAL_SRC_COLOR, job->alpha << 24 | (mask ? job->colour : 0));
 	at = put(at, DE_GLOBAL_DEST_COLOR, 0xffffffff);
 	at = put(at, DE_COLOR_MULTIPLY_MODES, multiply);
-	at = put(at, DE_PE_TRANSPARENCY, 0);
+	at = put(at, DE_PE_TRANSPARENCY, keyed ? DE_PE_TRANSPARENCY_SOURCE_KEY : 0);
 	at = put(at, DE_PE_CONTROL, 0);
 	at = put(at, DE_PE_DITHER_LOW, 0xffffffff);
 	at = put(at, DE_PE_DITHER_HIGH, 0xffffffff);
-	*at++ = CMD_DRAW_2D | 1 << 8;
-	*at++ = 0;
-	*at++ = job->x | job->y << 16;
-	*at++ = (job->x + job->w) | (job->y + job->h) << 16;
-	/* as libdrm's etnaviv test: a rectangle is only sure to be drawn with these after it */
-	at = put(at, 4, 0);
-	at = put(at, 4, 0);
-	return put(at, 4, 0);
+	if (line) {
+		l->at = put_line(at, job);
+		return;
+	}
+	if (stripes == 1) {
+		l->at = put_rectangle(at, x, y, job->x, job->y, job->w, job->h);
+		return;
+	}
+	l->at = at;
+	for (at_x = 0; at_x < job->w; at_x += w) {
+		const u32 wide = STRIPE / pixel_size(job->dst.format);
+
+		w = min_t(u32, job->w - at_x, wide - (job->x + at_x) % wide);
+		make_room(l, RECTANGLE_WORDS);
+		l->at = put_rectangle(l->at, x + at_x, y, job->x + at_x, job->y, w, job->h);
+	}
 }
 
 /* Nearer pixels count for more. Made smaller, each is a mix of all that it covers, as far
@@ -326,7 +542,6 @@ static u32 *put_kernel(u32 *at, u32 ratio)
 
 static u32 *put_pass(u32 *at, const struct step *s)
 {
-	at = put(at, GL_PIPE_SELECT, 1);
 	at = put(at, DE_SRC_ADDRESS, s->src);
 	at = put(at, DE_SRC_STRIDE, s->src_stride);
 	at = put(at, DE_SRC_ROTATION_CONFIG, s->right);
@@ -367,16 +582,38 @@ static u32 *put_pass(u32 *at, const struct step *s)
 	return put(at, DE_VR_CONFIG, s->down);
 }
 
-static u32 *put_step(u32 *at, const struct step *step)
+/* All of the drawing registers, the first rectangle, and what may have to be finished before */
+#define STEP_WORDS (FINISH_WORDS + 86)
+static void put_step(struct list *l, const struct step *step)
 {
-	switch (step->kind) {
-	case STEP_KERNEL:
-		return put_kernel(at, step->ratio);
-	case STEP_PASS:
-		return put_pass(at, step);
-	default:
-		return put_job(at, step);
+	BUILD_BUG_ON(STEP_WORDS + 2 > SLOT_WORDS);
+	make_room(l, STEP_WORDS);
+	if (step->kind == STEP_JOB) {
+		put_job(l, step);
+		return;
 	}
+	if (l->drawn)
+		put_finish(l);
+	l->at = step->kind == STEP_KERNEL ? put_kernel(l->at, step->ratio) : put_pass(l->at, step);
+	l->drawn = l->filter = step->kind == STEP_PASS;
+}
+
+/* Nothing is being drawn yet, or that would get the new colours */
+#define PALETTE_WORDS 120 /* at a time, what fits in a slot */
+#define PALETTE_SLOTS (256 / PALETTE_WORDS + 1)
+static void put_palette(struct list *l, const struct palette *palette)
+{
+	unsigned int i, n;
+
+	for (i = 0; i < 256; i += n) {
+		n = min(256 - i, (unsigned int)PALETTE_WORDS);
+		make_room(l, n + 2);
+		*l->at++ = CMD_LOAD_STATE | n << 16 | (DE_INDEX_COLOR_TABLE32 + i * 4) >> 2;
+		memcpy(l->at, &palette->table.colours[i], n * 4);
+		l->at += n;
+		*l->at++ = 0;
+	}
+	engine.palette = palette->serial;
 }
 
 static u32 *put_wait(u32 *at)
@@ -393,45 +630,37 @@ static u32 *put_wait(u32 *at)
 /* Steps that are checked, and that there is room for. Under submit_lock. */
 static u32 engine_submit(const struct step *steps, unsigned int count)
 {
-	const unsigned int slots = max(count, 1u);
-	u32 *first = engine.ring + engine.slot * (SLOT_SIZE / 4), *old = engine.wait;
+	u32 *first = engine.ring + engine.slot * SLOT_WORDS, *old = engine.wait;
+	struct list l = {.at = first, .start = first, .slot = engine.slot};
 	const u32 fence = engine.submitted + 1;
 	unsigned long flags;
 	unsigned int i;
-	u32 length = 0;
 
-	/* last to first: a step's LINK has to say how long the next one is */
-	for (i = slots; i-- > 0;) {
-		const unsigned int slot = (engine.slot + i) % SLOTS;
-		u32 *start = engine.ring + slot * (SLOT_SIZE / 4), *at = start;
-
-		at = count ? put_step(at, &steps[i]) : put(at, GL_PIPE_SELECT, 1);
-		at = put(at, GL_FLUSH_CACHE, GL_FLUSH_CACHE_PE2D);
-		at = put(at, GL_SEMAPHORE_TOKEN, FE_TO_PE);
-		*at++ = CMD_STALL;
-		*at++ = FE_TO_PE;
-		if (i == slots - 1) {
-			at = put(at, GL_EVENT, (fence % MAX_PENDING + 1) | GL_EVENT_FROM_PE);
-			engine.wait = at;
-			at = put_wait(at);
-		} else {
-			*at++ = CMD_LINK | length;
-			*at++ = engine.ring_dma + (slot + 1) % SLOTS * SLOT_SIZE;
-		}
-		length = (at - start) / 2;
+	l.at = put(l.at, GL_PIPE_SELECT, 1);
+	for (i = 0; i < count; i++) {
+		if (steps[i].palette && steps[i].palette->serial != engine.palette)
+			put_palette(&l, steps[i].palette);
 	}
+	for (i = 0; i < count; i++)
+		put_step(&l, &steps[i]);
+	make_room(&l, FINISH_WORDS + 6);
+	put_finish(&l);
+	l.at = put(l.at, GL_EVENT, (fence % MAX_PENDING + 1) | GL_EVENT_FROM_PE);
+	engine.wait = l.at;
+	l.at = put_wait(l.at);
+	end_slot(&l);
 
 	spin_lock_irqsave(&engine.lock, flags);
-	engine.slots_of[fence % MAX_PENDING] = slots;
-	engine.slots_used += slots;
+	engine.slots_of[fence % MAX_PENDING] = l.slots;
+	engine.slots_used += l.slots;
 	engine.submitted = fence;
 	spin_unlock_irqrestore(&engine.lock, flags);
-	engine.slot = (engine.slot + slots) % SLOTS;
+	engine.slot = (l.slot + 1) % SLOTS;
 
 	/* the engine may be reading these two words: the address goes first */
 	old[1] = engine.ring_dma + (first - engine.ring) * 4;
 	wmb();
-	WRITE_ONCE(old[0], CMD_LINK | length);
+	WRITE_ONCE(old[0], CMD_LINK | l.length);
 	wmb();
 	(void)READ_ONCE(old[0]); /* and out of the write buffer */
 	return fence;
@@ -465,29 +694,37 @@ static int check_surface(const struct c5_2d_surface *s, const struct buffer *buf
 static int check_job(const struct c5_2d_job *job, u32 src_w, u32 src_h, struct client *client, struct buffer *screen, struct step *step)
 {
 	const struct buffer *dst = find_buffer(client, job->dst.buffer, screen);
-	const bool across = job->turn == C5_2D_TURN_90 || job->turn == C5_2D_TURN_270;
+	const bool across = is_across(job);
 
 	if (!src_w) {
 		src_w = across ? job->h : job->w;
 		src_h = across ? job->w : job->h;
 	}
 
-	if (job->op > C5_2D_MASK || job->turn > C5_2D_TURN_270 || job->alpha > 255 || job->colour > 0xffffff ||
+	if (job->op > C5_2D_LINE || job->turn > (C5_2D_TURN_270 | C5_2D_MIRROR_X | C5_2D_MIRROR_Y) || job->alpha > 255 || job->colour > 0xffffff ||
 	    job->dst.format > C5_2D_RGB565 || !job->w || !job->h)
 		return -EINVAL;
 	if (check_surface(&job->dst, dst) || job->x + job->w > job->dst.width || job->y + job->h > job->dst.height)
 		return -EINVAL;
 	step->dst = dst->dma + job->dst.offset;
 	step->src = step->dst;
-	if (job->op != C5_2D_FILL) {
+	if (has_source(job)) {
+		const bool mixes = job->op == C5_2D_ADD || job->op == C5_2D_SOFT_ADD || job->op == C5_2D_MULTIPLY;
 		const struct buffer *src = find_buffer(client, job->src.buffer, screen);
 
-		if (job->src.format > C5_2D_UYVY || (job->src.format == C5_2D_A8) != (job->op == C5_2D_MASK))
+		if (job->src.format > C5_2D_INDEX8 || (!mixes && (job->src.format == C5_2D_A8) != (job->op == C5_2D_MASK)))
 			return -EINVAL;
+		if (job->op == C5_2D_KEYED && job->src.format == C5_2D_RGB565)
+			return -EINVAL;
+		if (job->src.format == C5_2D_INDEX8) {
+			if (!client->palette.serial || (job->op == C5_2D_KEYED && job->colour > 255))
+				return -EINVAL;
+			step->palette = &client->palette;
+		}
 		if (check_surface(&job->src, src) || job->src_x + src_w > job->src.width || job->src_y + src_h > job->src.height)
 			return -EINVAL;
 		step->src = src->dma + job->src.offset;
-	} else if (job->turn) {
+	} else if (job->turn & ~(job->op == C5_2D_LINE ? C5_2D_MIRROR_X : 0)) {
 		return -EINVAL;
 	}
 	return 0;
@@ -548,15 +785,41 @@ static u32 find_spare(phys_addr_t *at)
 
 static void sync_job(struct client *client, const struct c5_2d_job *job, u32 src_w, u32 src_h)
 {
-	const bool across = job->turn == C5_2D_TURN_90 || job->turn == C5_2D_TURN_270;
+	const bool across = is_across(job);
 
 	if (!src_w) {
 		src_w = across ? job->h : job->w;
 		src_h = across ? job->w : job->h;
 	}
-	if (job->op != C5_2D_FILL)
+	if (has_source(job))
 		sync_rows(client, &job->src, job->src_x, job->src_y, src_w, src_h, false);
 	sync_rows(client, &job->dst, job->x, job->y, job->w, job->h, true);
+}
+
+/* Many narrow jobs are many short pieces. At some point all at once is faster. */
+static void sync_jobs(struct client *client, const struct c5_2d_job *jobs, unsigned int count)
+{
+	u64 whole = 0;
+	u32 rows = 0;
+	unsigned int i;
+
+	for (i = 0; i < count; i++)
+		rows += jobs[i].w * pixel_size(jobs[i].dst.format) * 2 > jobs[i].dst.stride ? 1 : jobs[i].h;
+	if (rows < MANY_ROWS) {
+		for (i = 0; i < count; i++)
+			sync_job(client, &jobs[i], 0, 0);
+		return;
+	}
+	for (i = 0; i < count; i++) {
+		if (jobs[i].dst.buffer != C5_2D_SCREEN)
+			whole |= BIT_ULL(jobs[i].dst.buffer - 1);
+		if (has_source(&jobs[i]) && jobs[i].src.buffer != C5_2D_SCREEN)
+			whole |= BIT_ULL(jobs[i].src.buffer - 1);
+	}
+	for (i = 0; i < MAX_BUFFERS; i++) {
+		if (whole & BIT_ULL(i))
+			sync(&client->buffers[i], client->buffers[i].dma, client->buffers[i].size, DMA_BIDIRECTIONAL);
+	}
 }
 
 /* A job's surfaces are busy until this fence */
@@ -571,7 +834,7 @@ static void set_fence(struct client *client, const struct c5_2d_job *job, struct
 	dst->written_from = dst->written_to ? min(dst->written_from, from) : from;
 	dst->written_to = max(dst->written_to, to);
 	dst->fence = fence;
-	if (job->op != C5_2D_FILL)
+	if (has_source(job))
 		find_buffer(client, job->src.buffer, screen)->fence = fence;
 }
 
@@ -603,10 +866,18 @@ static bool room_for(unsigned int slots)
 /* Under the client's lock. 0 and the fence, or an error. */
 static int hand_over(const struct step *steps, unsigned int count, u32 *fence)
 {
+	unsigned int slots = 1, i; /* the end may need one */
+	bool palette = false;
 	int result = 0;
 
+	for (i = 0; i < count; i++) {
+		slots += slots_of(&steps[i]);
+		palette |= steps[i].palette != NULL;
+	}
+	if (palette)
+		slots += PALETTE_SLOTS;
 	mutex_lock(&engine.submit_lock);
-	if (!wait_event_timeout(engine.progress, room_for(max(count, 1u)), 2 * HZ))
+	if (!wait_event_timeout(engine.progress, room_for(slots), 2 * HZ))
 		engine.broken = true;
 	if (engine.broken)
 		result = -EIO;
@@ -642,10 +913,10 @@ static long submit(struct client *client, struct c5_2d_submit __user *argument)
 	mutex_lock(&client->lock);
 	for (i = 0; i < request.count && !result; i++) {
 		steps[i].job = &jobs[i];
-		result = jobs[i].src.format > C5_2D_A8 && jobs[i].op != C5_2D_FILL ? -EINVAL : check_job(&jobs[i], 0, 0, client, &screen, &steps[i]);
+		result = has_source(&jobs[i]) && is_video(jobs[i].src.format) ? -EINVAL : check_job(&jobs[i], 0, 0, client, &screen, &steps[i]);
 	}
-	for (i = 0; i < request.count && !result; i++)
-		sync_job(client, &jobs[i], 0, 0);
+	if (!result)
+		sync_jobs(client, jobs, request.count);
 	if (!result)
 		result = hand_over(steps, request.count, &request.fence);
 	for (i = 0; i < request.count && !result; i++)
@@ -751,17 +1022,17 @@ static long scale(struct client *client, struct c5_2d_scale __user *argument)
 
 	if (copy_from_user(&request, argument, sizeof(request)))
 		return -EFAULT;
-	if (!request.src_w || !request.src_h || request.flags & ~C5_2D_SMOOTH || job->op == C5_2D_FILL)
+	if (!request.src_w || !request.src_h || request.flags & ~C5_2D_SMOOTH || !has_source(job))
 		return -EINVAL;
 	if (request.flags & C5_2D_SMOOTH) {
-		if (job->op != C5_2D_COPY || job->turn)
+		if (job->op != C5_2D_COPY || job->turn || job->src.format == C5_2D_INDEX8)
 			return -EINVAL;
-		if (job->src.format > C5_2D_A8 && (job->src.width | job->src_x) & 1)
+		if (is_video(job->src.format) && (job->src.width | job->src_x) & 1)
 			return -EINVAL;
 		/* what 16.16 has room for */
 		if (request.src_w >= 32768 || request.src_h >= 32768 || job->src_x + request.src_w >= 32768 || job->src_y + request.src_h >= 32768)
 			return -EINVAL;
-	} else if (job->src.format > C5_2D_A8) {
+	} else if (is_video(job->src.format)) {
 		return -EINVAL;
 	}
 	steps = kcalloc(MAX_STEPS, sizeof(*steps), GFP_KERNEL);
@@ -878,6 +1149,24 @@ out:
 	return result;
 }
 
+static long set_palette(struct client *client, const struct c5_2d_palette __user *argument)
+{
+	struct c5_2d_palette *table = memdup_user(argument, sizeof(*table));
+
+	if (IS_ERR(table))
+		return PTR_ERR(table);
+	mutex_lock(&client->lock);
+	client->palette.table = *table;
+	mutex_lock(&engine.submit_lock);
+	if (!++engine.palettes)
+		engine.palettes++;
+	client->palette.serial = engine.palettes;
+	mutex_unlock(&engine.submit_lock);
+	mutex_unlock(&client->lock);
+	kfree(table);
+	return 0;
+}
+
 static long device_ioctl(struct file *file, unsigned int command, unsigned long argument)
 {
 	struct client *client = file->private_data;
@@ -902,6 +1191,8 @@ static long device_ioctl(struct file *file, unsigned int command, unsigned long 
 		return submit(client, user);
 	case C5_2D_IOC_SCALE:
 		return scale(client, user);
+	case C5_2D_IOC_PALETTE:
+		return set_palette(client, user);
 	case C5_2D_IOC_WAIT:
 		if (get_user(fence, (u32 __user *)user))
 			return -EFAULT;
